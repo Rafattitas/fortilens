@@ -57,12 +57,19 @@ def stream():
         "srcname": "guest",
         "srcintf": "guests",
     }
+    # Sign-in names (FSSO): a session named only on its first record, a passively
+    # learned name, a name across midnight and two people on one device.
     return [
         utm("web.whatsapp.com"),
-        record(),
+        record(user="J.Rivera"),
         record("2026-10-20T12:01:00Z", sentdelta="50", rcvddelta="70", duration="120"),
         labelled(
-            "2026-10-20T12:30:00Z", sessionid="20", sentdelta="10", rcvddelta="5000", **second
+            "2026-10-20T12:30:00Z",
+            sessionid="20",
+            sentdelta="10",
+            rcvddelta="5000",
+            user="m.chen",
+            **second,
         ),
         labelled(
             "2026-10-20T12:31:00Z",
@@ -72,9 +79,17 @@ def stream():
             apprisk="medium",
             sentdelta="300",
             rcvddelta="30",
+            user="a.okafor",
             **second,
         ),
-        record("2026-10-20T13:00:00Z", sessionid="30", sentdelta="7", rcvddelta="9", **guest),
+        record(
+            "2026-10-20T13:00:00Z",
+            sessionid="30",
+            sentdelta="7",
+            rcvddelta="9",
+            unauthuser="S.Novak",
+            **guest,
+        ),
         record(
             "2026-10-20T14:00:00Z",
             sessionid="40",
@@ -110,9 +125,16 @@ def stream():
             "sentdelta",
             "rcvddelta",
         ),
-        record("2026-10-20T23:59:30Z", sessionid="70", sentdelta="11", rcvddelta="12"),
         record(
-            "2026-10-21T00:00:30Z", sessionid="70", sentdelta="13", rcvddelta="14", duration="120"
+            "2026-10-20T23:59:30Z", sessionid="70", sentdelta="11", rcvddelta="12", user="j.rivera"
+        ),
+        record(
+            "2026-10-21T00:00:30Z",
+            sessionid="70",
+            sentdelta="13",
+            rcvddelta="14",
+            duration="120",
+            user="j.rivera",
         ),
         record("2026-10-21T01:00:00Z", sessionid="80", srcintf="mystery", srcintfrole="undefined"),
         record("2026-10-21T02:00:00Z", sessionid="90", vd="other"),
@@ -163,6 +185,9 @@ def observe(store, websites):
             accounting.timestamp_ns(BOTH[0]), accounting.timestamp_ns(BOTH[1])
         ),
         "diagnostics": store.diagnostics(),
+        "people_day1": store.people(*DAY1, now=LATER),
+        "people_both": store.people(*BOTH, now=LATER),
+        "people_person": store.people(*BOTH, now=LATER, person=" J.Rivera "),
     }
     vlans = [v.get("key") for v in reads["report_day1"].get("vlans", []) if v.get("key")]
     if vlans:
@@ -179,6 +204,11 @@ def observe(store, websites):
     }
     return {
         "totals": totals,
+        "people": {
+            row["person"]: [row["upload_bytes"], row["download_bytes"], row["devices"]]
+            for row in reads["people_both"]["people"]
+        },
+        "people_coverage": reads["people_both"]["summary"]["coverage"],
         "diagnostics": reads["diagnostics"],
         "reads": {name: digest(value) for name, value in reads.items()},
         "tables": table_digests(store),
@@ -219,7 +249,13 @@ def run_scenario(name, storage, folder):
             store.prune(LATER, ledger_days=3, summary_days=400)
             store.ingest(
                 [
-                    record("2026-10-20T12:02:00Z", sessionid="10", sentdelta="5", rcvddelta="5"),
+                    record(
+                        "2026-10-20T12:02:00Z",
+                        sessionid="10",
+                        sentdelta="5",
+                        rcvddelta="5",
+                        user="j.rivera",
+                    ),
                     record("2026-10-25T11:00:00Z", sessionid="99", sentdelta="1", rcvddelta="2"),
                 ]
             )
@@ -264,6 +300,7 @@ class AccountingFlowCharacterization(unittest.TestCase):
                 with self.subTest(scenario=name):
                     compact, legacy = expected["compact/" + name], expected["legacy/" + name]
                     self.assertEqual(compact["totals"], legacy["totals"])
+                    self.assertEqual(compact.get("people"), legacy.get("people"))
                     same = {k for k in compact["reads"] if k != "diagnostics"}
                     self.assertEqual(
                         {k: compact["reads"][k] for k in same},

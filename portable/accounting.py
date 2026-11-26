@@ -1229,6 +1229,50 @@ class StoreReports:
             )
         return first.date().isoformat(), final.isoformat()
 
+    def _labelled_coverage(self, table, since_ns, first, last, device, vlan):
+        """``(labelled bytes, Internet bytes)`` on the days a labelled roll-up covers.
+
+        `table` (site_daily, person_daily) started at `since_ns`. Its first day's
+        daily row also holds usage from before that moment, so on that day only
+        facts from then on are compared while the ledger still has them; once it
+        does not, the day is left out on both sides.
+        """
+        zone = self.zone()
+        since = datetime.fromtimestamp(since_ns // NS, zone).date()
+
+        def counted(source, low):
+            where, values = ["day>=?", "day<=?"], [low, last]
+            for column, value in (("device", device), ("vlan", vlan)):
+                if value:
+                    where.append(column + "=?")
+                    values.append(value)
+            return self.db.execute(
+                "SELECT COALESCE(SUM(json_extract(payload,'$.upload_bytes')+json_extract(payload,'$.download_bytes')),0) FROM "
+                + source
+                + " WHERE "
+                + " AND ".join(where),
+                values,
+            ).fetchone()[0]
+
+        if since.isoformat() < first:
+            return counted(table, first), counted("daily", first)
+        next_day = since + timedelta(days=1)
+        if since_ns >= self.state("ledger_floor_ns", 0):
+            day_end = timestamp_ns(
+                datetime.combine(next_day, datetime.min.time(), zone).isoformat()
+            )
+            internet = counted("daily", next_day.isoformat()) + sum(
+                fact["upload_bytes"] + fact["download_bytes"]
+                for fact, _ in self.ledger.range_facts_labels(since_ns, day_end)
+                if (not device or fact["device_id"] == device)
+                and (not vlan or fact["vlan"]["key"] == vlan)
+            )
+            return counted(table, since.isoformat()), internet
+        if next_day.isoformat() > last:
+            # Nothing comparable is left in the period: unknown, not zero.
+            return None, None
+        return counted(table, next_day.isoformat()), counted("daily", next_day.isoformat())
+
     def websites(self, start, end, *, now, site=None, device=None, vlan=None, limit=500):
         """Recorded Internet bytes by website for whole days, from `site_daily`.
 
@@ -1331,43 +1375,9 @@ class StoreReports:
         total = sum(x["total_bytes"] for x in rows)
         internet = None
         if since and since <= last:
-
-            def counted(table, low):
-                where, values = ["day>=?", "day<=?"], [low, last]
-                for column, value in (("device", device), ("vlan", vlan)):
-                    if value:
-                        where.append(column + "=?")
-                        values.append(value)
-                return self.db.execute(
-                    "SELECT COALESCE(SUM(json_extract(payload,'$.upload_bytes')+json_extract(payload,'$.download_bytes')),0) FROM "
-                    + table
-                    + " WHERE "
-                    + " AND ".join(where),
-                    values,
-                ).fetchone()[0]
-
-            if since < first:
-                internet, site_bytes = counted("daily", first), counted("site_daily", first)
-            else:
-                # The day websites were switched on: its daily row also holds usage
-                # from before, so only facts from that moment are compared.
-                zone = self.zone()
-                next_day = (datetime.fromisoformat(since) + timedelta(days=1)).date()
-                internet, site_bytes = (
-                    counted("daily", next_day.isoformat()),
-                    counted("site_daily", next_day.isoformat()),
-                )
-                if since_ns >= self.state("ledger_floor_ns", 0):
-                    day_end = timestamp_ns(
-                        datetime.combine(next_day, datetime.min.time(), zone).isoformat()
-                    )
-                    internet += sum(
-                        fact["upload_bytes"] + fact["download_bytes"]
-                        for fact, _ in self.ledger.range_facts_labels(since_ns, day_end)
-                        if (not device or fact["device_id"] == device)
-                        and (not vlan or fact["vlan"]["key"] == vlan)
-                    )
-                    site_bytes = counted("site_daily", since)
+            site_bytes, internet = self._labelled_coverage(
+                "site_daily", since_ns, first, last, device, vlan
+            )
             result["summary"]["coverage"] = min(1.0, site_bytes / internet) if internet else None
         result.update(sites=rows[:limit], devices=selected, truncated=len(rows) > limit)
         result["summary"].update(
@@ -1387,6 +1397,9 @@ class StoreReports:
         records named them; one device can serve several people.
         """
         first, last = self.site_days(start, end, now, what="Person")
+        if person is not None:
+            # Names are stored normalized (see `person_name`), so a selection is too.
+            person = person_name({"user": person})
         since_ns = self.state("people_first_ns")
         result = {
             "start_utc": iso(timestamp_ns(start)),
@@ -1458,10 +1471,13 @@ class StoreReports:
         ids = sorted(named)
         for index in range(0, len(ids), 500):
             page = ids[index : index + 500]
+            # The newest day comes from the primary-key index alone; only that
+            # day's rows are read and decoded.
             for day, row_device, payload in self.db.execute(
-                "SELECT day,device,payload FROM daily WHERE day>=? AND day<=? AND device IN ("
+                "SELECT d.day,d.device,d.payload FROM daily d JOIN (SELECT device,MAX(day) AS day "
+                "FROM daily WHERE day>=? AND day<=? AND device IN ("
                 + ",".join("?" * len(page))
-                + ")",
+                + ") GROUP BY device) m ON d.day=m.day AND d.device=m.device",
                 [first, last, *page],
             ):
                 if day >= known.get(row_device, ("",))[0]:
@@ -1494,19 +1510,13 @@ class StoreReports:
         internet = None
         if since_ns is not None:
             since = datetime.fromtimestamp(since_ns // NS, self.zone()).date().isoformat()
-            low = max(first, since)
-            if low <= last:
-                where, values = ["day>=?", "day<=?"], [low, last]
-                for column, value in (("device", device), ("vlan", vlan)):
-                    if value:
-                        where.append(column + "=?")
-                        values.append(value)
-                internet = self.db.execute(
-                    "SELECT COALESCE(SUM(json_extract(payload,'$.upload_bytes')+json_extract(payload,'$.download_bytes')),0) FROM daily WHERE "
-                    + " AND ".join(where),
-                    values,
-                ).fetchone()[0]
-                result["summary"]["coverage"] = min(1.0, total / internet) if internet else None
+            if since <= last:
+                named_bytes, internet = self._labelled_coverage(
+                    "person_daily", since_ns, first, last, device, vlan
+                )
+                result["summary"]["coverage"] = (
+                    min(1.0, named_bytes / internet) if internet else None
+                )
         result.update(people=rows[:limit], devices=selected, truncated=len(rows) > limit)
         result["summary"].update(
             total_bytes=total if rows else None,
@@ -2383,7 +2393,10 @@ class Store(StoreReports):
                 # Remembered as written only after the batch commits (see ingest).
                 pending[appid] = entry
         profile = {name: labels[key] for key, name in PROFILE_LABELS.items() if labels.get(key)}
-        person = person_name(labels)
+        # Only a device known by its MAC address keeps the person beside it. Other
+        # identities last one session or one record, so a profile for each of them
+        # would grow with every named session; profiles are never pruned.
+        person = person_name(labels) if fact.get("identity_kind") == "MAC" else None
         if not profile and person is None:
             return
         key = (fact["device_id"],)

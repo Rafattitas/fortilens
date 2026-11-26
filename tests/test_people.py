@@ -6,6 +6,7 @@ writes the signed-in account in the `user` field of traffic logs, or in
 are synthetic.
 """
 
+import json
 import re
 import sys
 import unittest
@@ -164,6 +165,48 @@ class PeopleTests(unittest.TestCase):
         self.assertEqual((profile["person"], profile["os"]), ("m.chen", "Linux"))
         self.assertEqual(profile["person_ns"], a.timestamp_ns("2026-10-20T12:02:00Z"))
 
+    def test_only_a_device_known_by_its_mac_keeps_a_person(self):
+        store = self.store()
+        # Without a MAC, each session is its own identity; it is counted but no
+        # profile is kept for it, so profiles cannot grow with every session.
+        store.ingest(
+            [
+                record(mastersrcmac="", srcname="vpn", user="m.chen"),
+                record(**LAPTOP, user="j.rivera"),
+            ]
+        )
+        self.assertEqual(set(totals(store)), {"m.chen", "j.rivera"})
+        profiles = [
+            json.loads(p) for (p,) in store.db.execute("SELECT payload FROM device_profile")
+        ]
+        self.assertEqual([p.get("person") for p in profiles], ["j.rivera"])
+
+    def test_a_selection_is_normalized_like_stored_names(self):
+        store = self.store()
+        store.ingest([record(user="j.rivera")])
+        result = store.people(*DAY, now=LATER, person="  J.RIVERA ")
+        self.assertEqual(result["person"], "j.rivera")
+        self.assertEqual([d["mac"] for d in result["devices"]], ["02:00:00:00:00:01"])
+
+    def test_coverage_on_the_first_named_day_starts_with_the_first_name(self):
+        store = self.store()
+        store.ingest(
+            [
+                record("2026-10-20T10:00:00Z", sessionid="5", srcport="1000"),
+                record(user="j.rivera"),
+            ]
+        )
+        # Usage from before the first name that day is not compared.
+        result = store.people(*DAY, now=LATER)
+        self.assertEqual(result["summary"]["internet_bytes"], 300)
+        self.assertEqual(result["summary"]["coverage"], 1.0)
+        # Once the raw records of that day expire, nothing comparable is left.
+        store.prune("2026-10-25T00:00:00Z", ledger_days=3, summary_days=400)
+        after = store.people(*DAY, now=LATER)
+        self.assertIsNone(after["summary"]["internet_bytes"])
+        self.assertIsNone(after["summary"]["coverage"])
+        self.assertEqual(totals(store), {"j.rivera": (100, 200)})
+
     def test_periods_are_whole_days(self):
         store = self.store()
         with self.assertRaises(ValueError):
@@ -189,6 +232,15 @@ class PeopleTests(unittest.TestCase):
             store.db.execute("DROP TABLE person_daily")
         result = store.people(*DAY, now=LATER)
         self.assertEqual((result["people"], result["summary"]["people"]), ([], 0))
+
+
+class CompactPeopleTests(PeopleTests):
+    """The same cases against the compact ledger that new installations use."""
+
+    def store(self):
+        store = a.Store(":memory:", CONFIG, INVENTORY, storage_format="compact")
+        self.addCleanup(store.close)
+        return store
 
 
 class PeoplePageTests(unittest.TestCase):
