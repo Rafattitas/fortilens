@@ -1971,7 +1971,11 @@ class Engine:
         span = {"start": start.isoformat(), "end": end.isoformat()}
         try:
             data["usage"] = self.report("custom", **span)
-        except (ServiceError, ValueError, OSError, sqlite3.Error):
+        except (ServiceError, ValueError, OSError, sqlite3.Error) as exc:
+            # Busy now is not "unavailable for this period": fail the build so the
+            # report is retried later in its window instead of going out without usage.
+            if str(exc) == "reports_busy" or isinstance(exc, sqlite3.OperationalError):
+                raise
             data["usage"] = None
         # How far the logs have been counted: the report says so when it falls short.
         with self.lock:

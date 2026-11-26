@@ -58,7 +58,8 @@ HISTORY = 300
 # delays, then every 15 minutes, for up to six hours.
 RETRY_DELAYS = (60, 120, 300, 600, 900)
 RETRY_MAX_AGE = 6 * 3600
-RETRYABLE = {"telegram_unreachable", "email_unreachable"}
+# Temporary failures: the message is queued and sent again with the retry delays.
+RETRYABLE = {"telegram_unreachable", "telegram_busy", "email_unreachable", "email_deferred"}
 # Health-check state per line and check; other states are not evidence (see line_signals).
 LINE_STATE_QUERY = 'fortigate_virtual_wan_status{state=~"up|down"}'
 # A report says its usage is incomplete when counting lags the period's end by more.
@@ -189,8 +190,11 @@ MESSAGES = {
     "not_configured": "This channel is not set up.",
     "telegram_rejected": "Telegram refused the message: check the bot token and the chat ID, and that the bot was added to the chat.",
     "telegram_unreachable": "api.telegram.org could not be reached from the server.",
+    "telegram_busy": "Telegram asked to send fewer messages for now; it is tried again shortly.",
     "email_auth": "The mail server refused the user name or password.",
     "email_rejected": "The mail server refused the sender or a recipient.",
+    "email_deferred": "The mail server asked to try again later; it is tried again shortly.",
+    "email_partial": "The mail server refused some recipients; the others received the message.",
     "email_unreachable": "The mail server could not be reached, or TLS failed.",
 }
 
@@ -211,6 +215,9 @@ def send_telegram(token, chat_id, text, *, opener=None, timeout=15):
         with opener.open(request, timeout=timeout) as response:
             result = json.loads(response.read(65536) or b"{}")
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            # Too many messages (a group allows about 20 a minute): temporary.
+            raise DeliveryError("telegram_busy") from None
         raise DeliveryError(
             "telegram_rejected" if 400 <= exc.code < 500 else "telegram_unreachable"
         ) from None
@@ -230,6 +237,7 @@ def send_email(c, password, subject, text, *, smtp=smtplib, timeout=20, html_bod
     if html_body:
         message.add_alternative(html_body, subtype="html")
     context = ssl.create_default_context()
+    refused = {}
     try:
         if e["security"] == "tls":
             client = smtp.SMTP_SSL(e["host"], e["port"], timeout=timeout, context=context)
@@ -240,13 +248,23 @@ def send_email(c, password, subject, text, *, smtp=smtplib, timeout=20, html_bod
                 client.starttls(context=context)
             if e["user"]:
                 client.login(e["user"], password or "")
-            client.send_message(message)
+            refused = client.send_message(message) or {}
     except smtplib.SMTPAuthenticationError:
         raise DeliveryError("email_auth") from None
-    except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
-        raise DeliveryError("email_rejected") from None
+    # 4xx replies (greylisting, a full mailbox, too many connections) are temporary.
+    except smtplib.SMTPRecipientsRefused as exc:
+        codes = [code for code, _ in exc.recipients.values()]
+        temporary = bool(codes) and all(400 <= code < 500 for code in codes)
+        raise DeliveryError("email_deferred" if temporary else "email_rejected") from None
+    except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
+        raise DeliveryError(
+            "email_deferred" if 400 <= exc.smtp_code < 500 else "email_rejected"
+        ) from None
     except (smtplib.SMTPException, OSError, ssl.SSLError, ValueError, http.client.HTTPException):
         raise DeliveryError("email_unreachable") from None
+    if refused:
+        # The others received it, so it is not sent again; the refusal is recorded.
+        raise DeliveryError("email_partial")
 
 
 def send(c, secrets, channel, subject, text, **kwargs):

@@ -467,6 +467,11 @@ class DeliveryTests(unittest.TestCase):
             ),
             (OSError("network down"), "telegram_unreachable"),
             (json.dumps({"ok": False}).encode(), "telegram_rejected"),
+            # Too many messages is temporary: queued and sent again, not dropped.
+            (
+                urllib.error.HTTPError("https://api.telegram.org", 429, "Too Many", {}, None),
+                "telegram_busy",
+            ),
         ):
             with self.subTest(code=code), self.assertRaises(n.DeliveryError) as raised:
                 n.send_telegram(TOKEN, "-1001234", "hello", opener=Opener(result))
@@ -519,6 +524,60 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaises(n.DeliveryError) as raised:
             n.send_email(c, "secret", "Subject", "Body", smtp=Smtp)
         self.assertEqual(raised.exception.code, "email_auth")
+
+    def test_email_tells_temporary_refusals_from_permanent_ones(self):
+        c = settings(
+            email={
+                "enabled": True,
+                "host": "smtp.example.com",
+                "sender": "a@example.com",
+                "to": ["b@example.com", "c@example.com"],
+            }
+        )
+
+        class Client:
+            outcome = None
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def starttls(self, context):
+                pass
+
+            def send_message(self, message):
+                if isinstance(Client.outcome, Exception):
+                    raise Client.outcome
+                return Client.outcome
+
+        class Smtp:
+            SMTP = Client
+            SMTP_SSL = Client
+
+        greylisted = {"b@example.com": (450, b"later"), "c@example.com": (451, b"later")}
+        unknown = {"b@example.com": (450, b"later"), "c@example.com": (550, b"no")}
+        for outcome, code in (
+            (smtplib.SMTPRecipientsRefused(greylisted), "email_deferred"),
+            (smtplib.SMTPRecipientsRefused(unknown), "email_rejected"),
+            (smtplib.SMTPSenderRefused(421, b"busy", "a@example.com"), "email_deferred"),
+            (smtplib.SMTPDataError(554, b"spam"), "email_rejected"),
+            ({"c@example.com": (550, b"no")}, "email_partial"),
+        ):
+            Client.outcome = outcome
+            with self.subTest(code=code), self.assertRaises(n.DeliveryError) as raised:
+                n.send_email(c, "", "Subject", "Body", smtp=Smtp)
+            self.assertEqual(raised.exception.code, code)
+            self.assertIn(code, n.MESSAGES)
+        self.assertTrue({"email_deferred", "telegram_busy"} <= n.RETRYABLE)
+        # A partial refusal is not sent again: the others already have it.
+        self.assertNotIn("email_partial", n.RETRYABLE)
+        Client.outcome = {}
+        n.send_email(c, "", "Subject", "Body", smtp=Smtp)
 
     def test_secret_file_keeps_only_known_keys(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1099,6 +1158,24 @@ class ServiceReportTests(unittest.TestCase):
         self.assertTrue(u.watched("logs_stopped:", set(), {}))
         # A whole step without any metrics or logs runs and opens nothing.
         self.assertEqual(engine.alert_step(now), [])
+
+    def test_a_report_is_retried_when_usage_is_only_busy(self):
+        from unittest.mock import patch
+
+        u, engine = self.engine()
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        # Busy is temporary: the build fails, so the report waits for its retry.
+        with patch.object(engine, "report", side_effect=u.ServiceError("reports_busy")):
+            with self.assertRaises(u.ServiceError):
+                engine.build_report("daily", now=now)
+            c = settings(telegram={"enabled": True, "chat_id": "-1001234"})
+            engine.send_report("daily", c, {"telegram_bot_token": "x"}, now)
+        self.assertEqual(engine._report_retry["daily"], now + u.REPORT_RETRY_SECONDS)
+        self.assertNotIn("daily", engine.alerts.state["reports"])
+        # A range that cannot be read in time stays a report without usage.
+        with patch.object(engine, "report", side_effect=u.ServiceError("report_scan_too_long")):
+            text = engine.build_report("daily", now=now)["text"]
+        self.assertIn("Recorded usage is unavailable for this period.", text)
 
 
 if __name__ == "__main__":
