@@ -59,6 +59,8 @@ HISTORY = 300
 RETRY_DELAYS = (60, 120, 300, 600, 900)
 RETRY_MAX_AGE = 6 * 3600
 RETRYABLE = {"telegram_unreachable", "email_unreachable"}
+# Health-check state per line and check; other states are not evidence (see line_signals).
+LINE_STATE_QUERY = 'fortigate_virtual_wan_status{state=~"up|down"}'
 # A report says its usage is incomplete when counting lags the period's end by more.
 BEHIND_NOTE_SECONDS = 300
 SLOW_LOSS_PCT = 20
@@ -662,7 +664,15 @@ def line_signals(query, site, *, delay_baseline, traffic_baseline, at_work):
             for n in names
             for r in ("line_down", "line_slow", "line_starved")
         ]
-    status = _by(query('fortigate_virtual_wan_status{state="up"}'), "interface", "sla")
+    # Each check reports one state per line. Only an explicit up or down is
+    # evidence: "error" means the line is not one of that check's members and
+    # "disable" means the member is turned off, neither of which is an outage.
+    status = {}
+    for (iface, sla, state), value in _by(
+        query(LINE_STATE_QUERY), "interface", "sla", "state"
+    ).items():
+        if value >= 1:
+            status[(iface, sla)] = state == "up"
     loss = _by(
         query("avg_over_time(fortigate_virtual_wan_packet_loss_ratio[10m]) * 100"),
         "interface",
@@ -693,8 +703,9 @@ def line_signals(query, site, *, delay_baseline, traffic_baseline, at_work):
     preferred = site.get("sla", "")
     out = []
     for name in names:
+        # sla -> True (up) or False (down), for the checks that judge this line.
         checks = {sla: v for (i, sla), v in status.items() if i == name}
-        down = None if not checks else max(checks.values()) < 1
+        down = None if not checks else not any(checks.values())
         out.append(
             {
                 "rule": "line_down",
@@ -777,14 +788,14 @@ def line_signals(query, site, *, delay_baseline, traffic_baseline, at_work):
                 or f"Download {rx.get((name,), 0):.1f}, upload {tx.get((name,), 0):.1f} Mbps.",
             }
         )
-        states = set(v >= 1 for v in checks.values())
+        states = set(checks.values())
         out.append(
             {
                 "rule": "checks_disagree",
                 "subject": name,
                 "bad": None if len(checks) < 2 else len(states) > 1,
                 "text": "Its health checks give opposite answers: "
-                + ", ".join(f"{k} {'up' if v >= 1 else 'down'}" for k, v in sorted(checks.items()))
+                + ", ".join(f"{k} {'up' if v else 'down'}" for k, v in sorted(checks.items()))
                 + ". This is a check problem, not an outage.",
             }
         )
@@ -1006,26 +1017,34 @@ def report_window(kind, now, zone, last_daily=None):
 def isp_lines(query_range, names, start, end, preferred, *, step=300):
     """Per line, for its provider: time it worked, outages and degraded periods.
 
-    Down means no health check reported the line alive. Each interval holds
-    the share of its scrapes the line was alive, so an outage shorter than the
-    interval still shows, with the minutes it was actually down. Loss is the configured
-    check when it covers the line, otherwise the line's best check, as on the
-    Internet links page. Intervals without samples count as unobserved.
+    Down means a health check reported the line down and none reported it
+    alive. Each interval holds the share of its scrapes the line was alive, so
+    an outage shorter than the interval still shows, with the minutes it was
+    actually down. Loss is the configured check when it covers the line,
+    otherwise the line's best check, as on the Internet links page. Intervals
+    without samples, or in which no check said up or down (a member that is
+    disabled or not in any check), count as unobserved.
     """
     out = []
     window = f"[{step}s]"
     for name in names:
         where = 'interface="' + name + '"'
-        alive = query_range(
-            'max(avg_over_time(fortigate_virtual_wan_status{state="up",'
-            + where
-            + "}"
-            + window
-            + "))",
-            start,
-            end,
-            step,
-        )
+
+        def share(state):
+            return query_range(
+                "max(avg_over_time(fortigate_virtual_wan_status{state="
+                + json.dumps(state)
+                + ","
+                + where
+                + "}"
+                + window
+                + "))",
+                start,
+                end,
+                step,
+            )
+
+        alive, dead = share("up"), share("down")
         loss = query_range(
             "avg_over_time(fortigate_virtual_wan_packet_loss_ratio{"
             + where
@@ -1057,7 +1076,13 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
             end,
             step,
         )
-        values = {int(float(t)): float(v) for t, v in alive}
+        up_share = {int(float(t)): float(v) for t, v in alive}
+        down_share = {int(float(t)): float(v) for t, v in dead}
+        values = {
+            t: up_share.get(t, 0.0)
+            for t in set(up_share) | set(down_share)
+            if up_share.get(t, 0.0) > 0 or down_share.get(t, 0.0) > 0
+        }
         lost = {int(float(t)): float(v) for t, v in loss}
         late = {int(float(t)): float(v) for t, v in delay}
         times = sorted(values)

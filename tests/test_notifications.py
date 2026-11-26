@@ -32,6 +32,22 @@ def vector(*rows):
     return [{"metric": metric, "value": [0, str(value)]} for metric, value in rows]
 
 
+def states(*rows):
+    """Health-check state series: one up and one down series per (line, check, state)."""
+    out = []
+    for metric, state in rows:
+        for name in ("up", "down"):
+            out.append({"metric": {**metric, "state": name}, "value": [0, str(int(state == name))]})
+    return out
+
+
+def checked(alive, expr):
+    """A range of up shares as the up query; the rest of each interval as the down query."""
+    if 'state="up"' in expr:
+        return alive
+    return [[t, str(1 - float(v))] for t, v in alive]
+
+
 class SettingsTests(unittest.TestCase):
     def test_defaults_are_off_and_complete(self):
         c = settings()
@@ -522,11 +538,11 @@ class SignalTests(unittest.TestCase):
     def query(self, overrides=None):
         data = {
             'up{job="fortigate"}': vector(({"job": "fortigate"}, 1)),
-            'fortigate_virtual_wan_status{state="up"}': vector(
-                ({"interface": "internal3", "sla": "google"}, 1),
-                ({"interface": "internal3", "sla": "ping1"}, 1),
-                ({"interface": "wan2", "sla": "google"}, 0),
-                ({"interface": "wan2", "sla": "ping1"}, 0),
+            n.LINE_STATE_QUERY: states(
+                ({"interface": "internal3", "sla": "google"}, "up"),
+                ({"interface": "internal3", "sla": "ping1"}, "up"),
+                ({"interface": "wan2", "sla": "google"}, "down"),
+                ({"interface": "wan2", "sla": "ping1"}, "down"),
             ),
             "loss": vector(
                 ({"interface": "internal3", "sla": "google"}, 24),
@@ -687,9 +703,9 @@ class SummaryAndDeviceTests(unittest.TestCase):
         }
         data = {
             'up{job="fortigate"}': vector(({"job": "fortigate"}, 1)),
-            'fortigate_virtual_wan_status{state="up"}': vector(
-                ({"interface": "internal3", "sla": "google"}, 1),
-                ({"interface": "internal3", "sla": "ping"}, 0),
+            n.LINE_STATE_QUERY: states(
+                ({"interface": "internal3", "sla": "google"}, "up"),
+                ({"interface": "internal3", "sla": "ping"}, "down"),
             ),
         }
 
@@ -716,6 +732,36 @@ class SummaryAndDeviceTests(unittest.TestCase):
         self.assertIs(s["checks_disagree"]["bad"], True)
         self.assertIn("google up, ping down", s["checks_disagree"]["text"])
         self.assertIs(s["line_down"]["bad"], False)
+
+    def test_lines_outside_a_check_or_disabled_are_not_down(self):
+        site = {"confirmed_wan_interfaces": ["internal3", "wan2", "internal5"], "sla": "google"}
+        data = {
+            'up{job="fortigate"}': vector(({"job": "fortigate"}, 1)),
+            n.LINE_STATE_QUERY: states(
+                # internal3 is not a member of "ping": that check reports error, not down.
+                ({"interface": "internal3", "sla": "google"}, "up"),
+                ({"interface": "internal3", "sla": "ping"}, "error"),
+                ({"interface": "wan2", "sla": "google"}, "down"),
+                ({"interface": "wan2", "sla": "ping"}, "error"),
+                # A member turned off in SD-WAN.
+                ({"interface": "internal5", "sla": "google"}, "disable"),
+                ({"interface": "internal5", "sla": "ping"}, "disable"),
+            ),
+        }
+
+        def query(expr):
+            return data.get(expr, [])
+
+        s = {
+            (x["rule"], x["subject"]): x["bad"]
+            for x in n.line_signals(
+                query, site, delay_baseline={}, traffic_baseline={}, at_work=True
+            )
+        }
+        self.assertIs(s[("line_down", "internal3")], False)
+        self.assertIsNone(s[("checks_disagree", "internal3")])
+        self.assertIs(s[("line_down", "wan2")], True)
+        self.assertIsNone(s[("line_down", "internal5")])
 
     def test_a_device_filling_a_line_is_named_and_closes_when_it_stops(self):
         site = {"wan_speeds": {"internal3": {"down_mbps": 35, "up_mbps": 5}}}
@@ -784,7 +830,7 @@ class ReportTests(unittest.TestCase):
 
         def query_range(expr, a, b, s):
             if "status" in expr:
-                return alive
+                return checked(alive, expr)
             if "packet_loss" in expr:
                 return loss if 'sla="google"' in expr else []
             return delay
@@ -807,7 +853,7 @@ class ReportTests(unittest.TestCase):
 
         def query_range(expr, a, b, s):
             queries.append(expr)
-            return alive if "status" in expr else []
+            return checked(alive, expr) if "status" in expr else []
 
         line = n.isp_lines(query_range, ["wan2"], start, start + 100 * step, "google")[0]
         self.assertIn("avg_over_time(fortigate_virtual_wan_status", queries[0])
@@ -820,6 +866,22 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(line["up_pct"], 100 - (0.4 + 0.2))
         _, body, table = n._isp_section(line, CAIRO)
         self.assertEqual(table[1][2], "2 min")
+
+    def test_provider_report_does_not_count_a_disabled_member_as_down(self):
+        step, start = 300, 1_000_000_200
+        # Intervals 20-29: the member was turned off, so no check said up or down.
+        up = [[start + i * step, "0" if 20 <= i < 30 else "1"] for i in range(100)]
+        down = [[start + i * step, "0"] for i in range(100)]
+
+        def query_range(expr, a, b, s):
+            if "status" in expr:
+                return up if 'state="up"' in expr else down
+            return []
+
+        line = n.isp_lines(query_range, ["wan2"], start, start + 100 * step, "google")[0]
+        self.assertEqual(line["outages"], [])
+        self.assertAlmostEqual(line["observed_pct"], 90.0)
+        self.assertAlmostEqual(line["up_pct"], 100.0)
 
     def test_usage_counted_short_of_the_period_end_says_it_is_incomplete(self):
         start = datetime(2026, 11, 14, tzinfo=CAIRO)
