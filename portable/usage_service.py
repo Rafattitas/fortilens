@@ -172,6 +172,31 @@ VOLUME_MAX_DAYS = 92
 VOLUME_CACHE_SECONDS = 60
 
 
+# Series every working collection returns: interface link state and SD-WAN state.
+CORE_SERIES_QUERY = (
+    'count(fortigate_interface_link_up{job="fortigate"})'
+    ' or count(fortigate_virtual_wan_status{job="fortigate"})'
+)
+
+
+def fortigate_reachable(up, probes, core_series):
+    """Whether the FortiGate API answers, from the exporter's scrape results.
+
+    `up` is 0 when the exporter itself did not answer the scrape. `probe_success`
+    is 0 when any selected probe failed, which can be one optional or
+    permission-limited endpoint while the FortiGate answers everything else;
+    only when no core series arrived either is the FortiGate unreachable.
+    `core_series` is called only then. None means there is no evidence.
+    """
+    if not up and not probes:
+        return None
+    if up and min(up) < 1:
+        return False
+    if probes and min(probes) < 1:
+        return core_series()
+    return True
+
+
 def fortios_support(version):
     """How far a FortiOS version is covered by real-device checks."""
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(version or ""))
@@ -1809,11 +1834,11 @@ class Engine:
                 traffic_baseline=self._traffic_baseline[1],
                 at_work=at_work,
             )
-            up = [
-                float(r["value"][1])
-                for r in query('up{job="fortigate"}') + query('probe_success{job="fortigate"}')
-            ]
-            fortigate_up = None if not up else min(up) >= 1
+            fortigate_up = fortigate_reachable(
+                [float(r["value"][1]) for r in query('up{job="fortigate"}')],
+                [float(r["value"][1]) for r in query('probe_success{job="fortigate"}')],
+                lambda: bool(query(CORE_SERIES_QUERY)),
+            )
         except (ServiceError, OSError, ValueError, KeyError, IndexError, TypeError):
             fortigate_up = None
         limit = self.config.get("accounting_max_bytes")

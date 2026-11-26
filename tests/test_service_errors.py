@@ -464,5 +464,26 @@ class ServiceErrorTests(unittest.TestCase):
         self.assertNotIn(SECRET, json.dumps(result))
 
 
+class FortiGateReachabilityTests(unittest.TestCase):
+    def test_one_failed_probe_is_not_an_unreachable_fortigate(self):
+        asked = []
+
+        def core():
+            asked.append(True)
+            return True
+
+        self.assertIsNone(usage.fortigate_reachable([], [], core))
+        self.assertIs(usage.fortigate_reachable([1.0], [1.0], core), True)
+        self.assertEqual(asked, [])
+        # One selected probe failed, but interface and SD-WAN series still arrive.
+        self.assertIs(usage.fortigate_reachable([1.0], [0.0], core), True)
+        self.assertEqual(asked, [True])
+        # Nothing from the FortiGate arrived at all.
+        self.assertIs(usage.fortigate_reachable([1.0], [0.0], lambda: False), False)
+        # The exporter itself did not answer the scrape.
+        self.assertIs(usage.fortigate_reachable([0.0], [1.0], core), False)
+        self.assertIn("fortigate_interface_link_up", usage.CORE_SERIES_QUERY)
+
+
 if __name__ == "__main__":
     unittest.main()
