@@ -132,6 +132,8 @@ INTERFACE_ROUTE = "/api/v2/monitor/system/interface"
 LIVE_ROWS = 500
 MIN_STEP_SECONDS = 1
 LIVE_CACHE_SECONDS = 5
+# At most this long behind another Live read (two FortiView reads and a counter sample).
+LIVE_WAIT_SECONDS = 20
 
 
 def fv_rows(response):
@@ -170,6 +172,46 @@ INCIDENT_MAX_SECONDS = 12 * 3600
 # Line volume from the interface counters: longest custom period and how long a result is kept.
 VOLUME_MAX_DAYS = 92
 VOLUME_CACHE_SECONDS = 60
+
+
+WAN_SDWAN_METRICS = (
+    "up|fortigate_virtual_wan_status|fortigate_virtual_wan_latency_seconds"
+    "|fortigate_virtual_wan_latency_jitter_seconds|fortigate_virtual_wan_packet_loss_ratio"
+    "|fortigate_virtual_wan_active_sessions"
+)
+WAN_COUNTER_METRICS = (
+    "fortigate_interface_link_up|fortigate_interface_receive_bytes_total"
+    "|fortigate_interface_transmit_bytes_total"
+)
+WAN_COUNTER_POINTS = 20  # the bandwidth estimate uses the newest 20 counter samples
+
+
+def wan_queries(c, seconds, scrape, freshness):
+    """The Prometheus range selectors behind /api/wan.
+
+    Only the WAN lines, the VDOM and the configured health check are read: the
+    rest used to be dropped after parsing, and over 7 days it could be most of
+    a reply large enough to exhaust the worker's memory. Link state and the
+    interface counters are read over a short window, since only their newest
+    samples are used. A missing label reads as empty in PromQL, so a trailing
+    "|" keeps series without that label, as the parser does.
+    """
+    names = c.get("confirmed_wan_interfaces") or c.get("wan_interfaces") or []
+    scope = ',job="fortigate",instance=' + json.dumps(c["fortigate_host"])
+    if c.get("vdom"):
+        scope += ",vdom=~" + json.dumps(re.escape(c["vdom"]) + "|")
+    lines = "|".join(re.escape(n) for n in names)
+    sdwan = scope
+    if names:
+        sdwan += ",interface=~" + json.dumps(lines + "|")
+    if c.get("sla"):
+        sdwan += ",sla=~" + json.dumps(re.escape(c["sla"]) + "|")
+    counters = scope + (",name=~" + json.dumps(lines) if names else "")
+    short = int(min(seconds, WAN_COUNTER_POINTS * scrape + 2 * freshness))
+    return [
+        "{__name__=~" + json.dumps(WAN_SDWAN_METRICS) + sdwan + "}[" + str(seconds) + "s]",
+        "{__name__=~" + json.dumps(WAN_COUNTER_METRICS) + counters + "}[" + str(short) + "s]",
+    ]
 
 
 # Series every working collection returns: interface link state and SD-WAN state.
@@ -579,6 +621,7 @@ class Engine:
         self._diagnostics_cache = None
         self.live_lock = threading.Lock()
         self._live_cache = None
+        self._live_failure = None
         self._interface_sample = None
         self.step_seconds = None
         self.device = None
@@ -697,10 +740,25 @@ class Engine:
         pair of requests. These are FortiGate estimates of current sessions, not
         recorded accounting totals.
         """
-        now = time.time() if now is None else now
-        with self.live_lock:
+        given = now
+        if not self.live_lock.acquire(timeout=LIVE_WAIT_SECONDS):
+            # Another read is still waiting on the FortiGate. Share its last
+            # result instead of queueing behind it; with none yet, say busy.
+            cached = self._live_cache
+            if cached:
+                return json.loads(cached[1])
+            raise ServiceError("reports_busy")
+        try:
+            # Read the time after waiting, so a queued request can use the result
+            # the request ahead of it just stored.
+            now = time.time() if given is None else given
             if self._live_cache and now - self._live_cache[0] < LIVE_CACHE_SECONDS:
                 return json.loads(self._live_cache[1])
+            # A FortiGate that just failed is not asked again for a few seconds:
+            # several open pages and the alert check would otherwise each wait on it.
+            failed = self._live_failure
+            if failed and 0 <= now - failed[0] < LIVE_CACHE_SECONDS:
+                raise ServiceError(failed[1])
             # FortiView returns rows in session order unless asked; sort_by
             # bandwidth makes a bounded page the busiest sources, not arbitrary ones.
             fixed = {"realtime": "true", "count": str(LIVE_ROWS), "sort_by": "bandwidth"}
@@ -740,11 +798,14 @@ class Engine:
                     "missing_fields": [],
                     "sorted_by_device": None,
                 }
-                raise ServiceError(
+                code = (
                     problems["fortiview"]
                     if problems["fortiview"] in ERROR_CODES
                     else "upstream_unavailable"
                 )
+                self._live_failure = (now, code)
+                raise ServiceError(code)
+            self._live_failure = None
             missing, ordered = check_live_rows(sources or [])
             if not ordered:
                 sources = sorted(sources, key=lambda row: -_bandwidth(row))
@@ -794,6 +855,8 @@ class Engine:
             result["compatibility"] = {**compatibility, "fortios": self.device_summary()}
             self._live_cache = (now, json.dumps(result))
             return result
+        finally:
+            self.live_lock.release()
 
     def device_summary(self):
         device = self.device or {}
@@ -1198,18 +1261,28 @@ class Engine:
     ):
         with self._read_snapshot() as (store, version):
             first, last, _ahead = self._bounds(store, period, at, start, end)
+
+            def compute():
+                # The read lock is held meanwhile: a long raw scan would make
+                # every other report wait, so it stops in time, as reports do.
+                try:
+                    return store.applications(
+                        first,
+                        last,
+                        app=app,
+                        category=category,
+                        device=device,
+                        vlan=vlan,
+                        history=app is not None or category is not None,
+                        deadline=time.monotonic() + REPORT_SCAN_SECONDS,
+                    )
+                except accounting.ReportTooLarge:
+                    raise ServiceError("report_scan_too_long") from None
+
             result = self._cached(
                 ("applications", version, period, first, last, app, category, device, vlan),
                 version,
-                lambda: store.applications(
-                    first,
-                    last,
-                    app=app,
-                    category=category,
-                    device=device,
-                    vlan=vlan,
-                    history=app is not None or category is not None,
-                ),
+                compute,
             )
             result["processing"] = self._snapshot_diagnostics(store, version)
         result["period"] = period
@@ -1226,25 +1299,22 @@ class Engine:
             raise ServiceError("wan_history_window_outside_budget")
         now = time.time()
         c = self.config
+        scrape = max(1, int(c.get("prometheus_scrape_seconds", 60)))
         freshness = max(120, c.get("prometheus_scrape_seconds", 60) * 2)
-        metrics = "up|fortigate_virtual_wan_status|fortigate_virtual_wan_latency_seconds|fortigate_virtual_wan_latency_jitter_seconds|fortigate_virtual_wan_packet_loss_ratio|fortigate_virtual_wan_active_sessions|fortigate_interface_link_up|fortigate_interface_receive_bytes_total|fortigate_interface_transmit_bytes_total"
-        expr = (
-            "{__name__=~"
-            + json.dumps(metrics)
-            + ',job="fortigate",instance='
-            + json.dumps(c["fortigate_host"])
-            + "}["
-            + str(seconds)
-            + "s]"
-        )
-        response = self.fetch(self.prometheus, "/api/v1/query", {"query": expr, "time": str(now)})
-        data = response.get("data") if isinstance(response, dict) else None
-        if (
-            not isinstance(data, dict)
-            or data.get("resultType") != "matrix"
-            or not isinstance(data.get("result"), list)
-        ):
-            raise ServiceError("unexpected_prometheus_response")
+        result = []
+        for expr in wan_queries(c, seconds, scrape, freshness):
+            response = self.fetch(
+                self.prometheus, "/api/v1/query", {"query": expr, "time": str(now)}
+            )
+            data = response.get("data") if isinstance(response, dict) else None
+            if (
+                not isinstance(data, dict)
+                or data.get("resultType") != "matrix"
+                or not isinstance(data.get("result"), list)
+            ):
+                raise ServiceError("unexpected_prometheus_response")
+            result.extend(data["result"])
+        data = {"result": result}
         up = []
         values = defaultdict(lambda: defaultdict(list))
         states = defaultdict(lambda: defaultdict(set))

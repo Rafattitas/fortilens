@@ -923,8 +923,12 @@ class StoreReports:
             == self.db.execute(count.format("app_daily"), (day,)).fetchone()[0]
         )
 
-    def _iter_app_rows(self, start, end):
-        """Whole days from `app_daily`; partial edges from retained facts and labels."""
+    def _iter_app_rows(self, start, end, deadline=None):
+        """Whole days from `app_daily`; partial edges from retained facts and labels.
+
+        Reading retained facts is the one unbounded step; past `deadline`
+        (a `time.monotonic()` value) it stops with ReportTooLarge, as reports do.
+        """
         zone = self.zone()
         start_local = datetime.fromtimestamp(start // NS, zone)
         end_local = datetime.fromtimestamp(end // NS, zone)
@@ -997,7 +1001,11 @@ class StoreReports:
                         partial = True
                 if not partial:
                     continue
-                for fact, labels in self.ledger.range_facts_labels(a, b):
+                for count, (fact, labels) in enumerate(self.ledger.range_facts_labels(a, b)):
+                    if deadline is not None and count % 1000 == 0 and time.monotonic() > deadline:
+                        raise ReportTooLarge(
+                            "Partial-day application detail did not finish in time"
+                        )
                     if fact["classification"] != "INTERNET":
                         continue
                     app, category = labels.get("app", ""), labels.get("appcat", "")
@@ -1012,7 +1020,16 @@ class StoreReports:
                     }
 
     def applications(
-        self, start, end, *, app=None, category=None, device=None, vlan=None, history=False
+        self,
+        start,
+        end,
+        *,
+        app=None,
+        category=None,
+        device=None,
+        vlan=None,
+        history=False,
+        deadline=None,
     ):
         """Recorded Internet bytes by application and category for [start,end).
 
@@ -1038,7 +1055,7 @@ class StoreReports:
             for column in columns:
                 target[column] += row[column]
 
-        for row in self._iter_app_rows(start, end):
+        for row in self._iter_app_rows(start, end, deadline):
             if vlan and row["vlan"]["key"] != vlan or device and row["device_id"] != device:
                 continue
             if row["app"] == "" and row["category"] == "":
@@ -1635,9 +1652,22 @@ class StoreReports:
     def history(self, device, *, months=False, vlan=None, limit=400):
         if not re.fullmatch(r"[a-f0-9]{64}", device) or not 1 <= limit <= 3650:
             raise ValueError("Invalid device history selection")
-        rows = self.db.execute(
-            "SELECT day,payload FROM daily WHERE device=? ORDER BY day DESC LIMIT 10000", (device,)
-        ).fetchall()
+        # The primary key is (day,device,vlan): looking each kept day up with the
+        # device is an index seek, where `WHERE device=?` alone walks every row.
+        oldest, newest = self.db.execute("SELECT MIN(day),MAX(day) FROM daily").fetchone()
+        rows = []
+        if oldest:
+            last = datetime.fromisoformat(newest).date()
+            span = (last - datetime.fromisoformat(oldest).date()).days + 1
+            days = [(last - timedelta(days=i)).isoformat() for i in range(min(span, 10000))]
+            for index in range(0, len(days), 500):
+                page = days[index : index + 500]
+                rows += self.db.execute(
+                    "SELECT day,payload FROM daily WHERE day IN ("
+                    + ",".join("?" * len(page))
+                    + ") AND device=?",
+                    [*page, device],
+                ).fetchall()
         values = {}
         for day, payload in rows:
             row = json.loads(payload)

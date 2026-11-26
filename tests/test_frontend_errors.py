@@ -245,7 +245,7 @@ process.stdin.on('end',async()=>{
  const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{disabled:false,textContent:'',hidden:false,value:'',replaceChildren(){},setAttribute(){}});return nodes.get(id)};
  const requests=[],drawn=[];let shown='';
  const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}};
- const context={URLSearchParams,$:node,period:'today',
+ const context={URLSearchParams,$:node,period:'today',liveReads:0,
   state:{auth:'synthetic-basic',busy:false,pending:false,report:null,view:'live',livePaused:false,liveReport:null},
   params(){return new URLSearchParams({period:context.period})},
   message(text){shown=text||''},errorText(){return 'Synthetic failure'},
@@ -287,6 +287,10 @@ process.stdin.on('end',async()=>{
    const failing=context.loadLive();context.toggleLivePause();
    requests[2].reject(Error('synthetic failure after pause'));await failing;await settle();
    assert(!node('live-status').textContent.includes('Synthetic failure'));
+   // Every read is counted out again, so the 10-second tick resumes after a slow one.
+   assert.equal(context.liveReads,0);
+   const slow=context.loadLive();assert.equal(context.liveReads,1);
+   requests[3].resolve({id:'slow'});await slow;assert.equal(context.liveReads,0);
   }else throw Error('unknown scenario');
   assert.equal(context.state.busy===true,false);
   process.stdout.write('PASS');

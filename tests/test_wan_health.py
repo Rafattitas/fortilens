@@ -667,5 +667,80 @@ class LineDeviceTests(unittest.TestCase):
         self.assertEqual(engine.wan_incident("uplink-a", start, start + 60)["reason"], "expired")
 
 
+class WanReaderTests(unittest.TestCase):
+    def test_the_week_is_read_for_wan_lines_only_and_counters_briefly(self):
+        import json
+        import re
+        import time
+
+        import accounting as a
+        import usage_service as u
+        from test_accounting import CONFIG, INVENTORY
+
+        store = a.Store(":memory:", {**CONFIG, "fortigate_host": "fw:443"}, INVENTORY)
+        self.addCleanup(store.close)
+        queries = []
+        t = int(time.time()) - 30
+
+        def fetch(base, route, params=None, **kwargs):
+            queries.append(params["query"])
+            if "fortigate_interface" in params["query"]:
+                result = [
+                    {
+                        "metric": {
+                            "__name__": "fortigate_interface_receive_bytes_total",
+                            "name": "uplink-a",
+                            "vdom": "root",
+                        },
+                        "values": [[t - 60, "0"], [t, "7500000"]],
+                    },
+                    {
+                        "metric": {
+                            "__name__": "fortigate_interface_link_up",
+                            "name": "uplink-a",
+                            "vdom": "root",
+                        },
+                        "values": [[t, "1"]],
+                    },
+                ]
+            else:
+                result = [
+                    {"metric": {"__name__": "up"}, "values": [[t - 60, "1"], [t, "1"]]},
+                    {
+                        "metric": {
+                            "__name__": "fortigate_virtual_wan_status",
+                            "interface": "uplink-a",
+                            "vdom": "root",
+                            "sla": "google",
+                            "state": "up",
+                        },
+                        "values": [[t - 60, "1"], [t, "1"]],
+                    },
+                ]
+            return {"status": "success", "data": {"resultType": "matrix", "result": result}}
+
+        engine = u.Engine(store, fetch=fetch)
+        engine.config = {
+            **engine.config,
+            "confirmed_wan_interfaces": ["uplink-a", "uplink.b"],
+            "vdom": "root",
+            "sla": "google",
+            "prometheus_scrape_seconds": 60,
+        }
+        r = engine.wan(7 * 86400)
+        sdwan, counters = queries
+        lines = re.escape("uplink-a") + "|" + re.escape("uplink.b")
+        self.assertIn("interface=~" + json.dumps(lines + "|"), sdwan)
+        self.assertIn("sla=~" + json.dumps("google|"), sdwan)
+        self.assertIn("[604800s]", sdwan)
+        self.assertIn("name=~" + json.dumps(lines), counters)
+        # Only the newest counter samples are used: 20 scrapes and twice the freshness.
+        self.assertIn("[1440s]", counters)
+        self.assertTrue(all("vdom=~" + json.dumps("root|") in q for q in queries))
+        line = {x["interface"]: x for x in r["interfaces"]}["uplink-a"]
+        self.assertEqual(line["physical_state"], "UP")
+        self.assertAlmostEqual(line["download_mbps"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

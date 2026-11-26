@@ -2993,11 +2993,14 @@ function liveBars(target, rows, label, empty, note) {
   if (empty) $(empty).hidden = rows.length > 0;
 }
 let liveTimer = null;
+/* Reads in flight. A slow FortiGate must not get a new read every tick while the
+   previous one still waits, and the newest-only rule would then discard every reply. */
+let liveReads = 0;
 function startLive() {
   stopLive();
   loadLive();
   liveTimer = setInterval(() => {
-    if (!document.hidden && !state.livePaused) loadLive();
+    if (!document.hidden && !state.livePaused && !liveReads) loadLive();
   }, 10000);
 }
 function stopLive() {
@@ -3021,6 +3024,7 @@ function toggleLivePause() {
 async function loadLive() {
   const current = latest('liveSequence');
   if (!state.liveReport) $('live-status').textContent = 'Reading FortiGate realtime sessions…';
+  liveReads += 1;
   try {
     const r = await api('/api/live');
     if (!current() || state.view !== 'live') return;
@@ -3030,6 +3034,8 @@ async function loadLive() {
     if (!current()) return;
     $('live-status').textContent =
       errorText(e) + (state.liveReport ? ' Showing the last successful update.' : '');
+  } finally {
+    liveReads -= 1;
   }
 }
 // The SD-WAN rules a device's source matches, in the order the FortiGate checks them.
