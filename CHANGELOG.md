@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade
+
+- No configuration, database or dashboard migration. Upgrade in place with
+  `install.sh --upgrade`; it restarts the management service and rebuilds the
+  accounting service and the console gateway.
+
+### Fixed
+
+- **Usage per line** on the Internet links page loads in the console and the
+  report gateway. Both refused its route, so it worked only in the demo. A test
+  now checks every route the report page calls.
+- **FortiGate unreachable** is raised only when nothing arrives from the
+  FortiGate. One failed exporter probe, for example an endpoint the API token
+  may not read, raised the critical alert while everything else was collected.
+- **Line down**, disagreeing health checks and the provider report count a line
+  as down only when a health check reports it down and none reports it up. A
+  line that is not a member of a check, or a member turned off in SD-WAN, is no
+  longer an outage; in the provider report those intervals are unobserved.
+- Telegram's "too many requests" and temporary mail-server replies (4xx) are
+  sent again with the retry delays instead of being marked failed. A mail
+  server that refuses only some recipients is recorded as such.
+- A scheduled report whose usage read was only busy is retried later in its
+  window instead of being sent with "Recorded usage is unavailable".
+- **Applications** stops a long raw-record scan in time with "This range needs
+  more raw records than can be read in time", as the device report does,
+  instead of holding every other report meanwhile.
+- **Live usage** waits at most 20 seconds behind another read and then shows the
+  last result; a failed FortiGate read is not repeated for 5 seconds, and the
+  page no longer starts a new read every 10 seconds while one is still waiting.
+- The Internet links history reads only the WAN lines, the VDOM and the
+  configured health check from Prometheus, and the interface counters over the
+  last minutes only. Over 7 days the whole reply could exhaust the accounting
+  service's memory on a FortiGate with many interfaces.
+- Device details look each kept day up by the device instead of reading every
+  daily row of every device.
+
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 
 ### Upgrade
