@@ -79,6 +79,7 @@ REPORT_ROUTES = {
     "/api/wan",
     "/api/wan/insights",
     "/api/wan/incident",
+    "/api/wan/volume",
 }
 QUERY_ROUTES = {
     "/grafana/api/ds/query",

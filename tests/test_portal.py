@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -310,6 +311,40 @@ class PortalTests(unittest.TestCase):
             self.assertIn("127.0.0.1:3002:8081", services["grafana"]["ports"])
             self.assertEqual(services["fortilens-portal"]["secrets"], ["usage_admin_password"])
             self.assertTrue((output / "usage/portal.py").is_file())
+
+
+class ReportRouteContractTests(unittest.TestCase):
+    """Every route the report page calls must reach the service that answers it.
+
+    The page is served through this gateway and through the management
+    console, whose helper proxies only `portal.REPORT_ROUTES`; a route missing
+    there works in the demo (which serves fixtures) but fails for real users.
+    """
+
+    ROOT = Path(__file__).resolve().parents[1]
+    # Answered by the gateway itself, not proxied to the usage service.
+    GATEWAY_ROUTES = {
+        "/api/session",
+        "/api/session/logout",
+        "/api/portal",
+        "/api/monitoring-status",
+    }
+
+    def test_every_page_route_is_proxied_and_answered(self):
+        page = (self.ROOT / "portable/reporting.html").read_text(encoding="utf-8")
+        service = (self.ROOT / "portable/usage_service.py").read_text(encoding="utf-8")
+        gateway = (self.ROOT / "portable/portal.py").read_text(encoding="utf-8")
+        called = set(re.findall(r"route === '(/api/[a-z/_-]+)'", page))
+        self.assertIn("/api/report", called)
+        for route in sorted(called):
+            with self.subTest(route=route):
+                if route in self.GATEWAY_ROUTES:
+                    self.assertIn('"' + route + '"', gateway)
+                    continue
+                self.assertIn(route, portal.REPORT_ROUTES)
+        for route in sorted(portal.REPORT_ROUTES):
+            with self.subTest(served=route):
+                self.assertIn('"' + route + '"', service)
 
 
 if __name__ == "__main__":
