@@ -19,14 +19,42 @@ sys.path.insert(0, str(ROOT))
 from management import install, upgrade  # noqa: E402
 
 
+OLD_USAGE = "sha256:" + "1" * 64
+OLD_SYSLOG = "sha256:" + "2" * 64
+
+
 class FakeHost:
-    def __init__(self, registry, fail=None):
+    """Docker as far as the upgrade sees it: image names, image IDs and containers.
+
+    `references` is the image name Compose gives each service, `tags` maps image
+    names to IDs, and `containers` holds the image ID each service runs. A
+    build gives the service's image name a new ID.
+    """
+
+    def __init__(self, registry, fail=None, local=False):
         self.registry = registry
         self.fail = fail
         self.calls = []
         self.images = []
         self.defined = {"fortilens-usage", "fortilens-portal", "grafana"}
         self.active = {"fortilens-usage", "fortilens-portal", "grafana"}
+        # A web installation names images after its project; a stack adopted
+        # from the command line keeps `:local`.
+        suffix = "local" if local else registry["project"]
+        self.references = {
+            "fortilens-usage": "fortilens-usage:" + suffix,
+            "fortilens-portal": "fortilens-usage:" + suffix,
+            "fortilens-syslog": "fortilens-syslog:" + suffix,
+            "grafana": "grafana/grafana@sha256:" + "9" * 64,
+        }
+        self.tags = {
+            "fortilens-usage:" + suffix: OLD_USAGE,
+            "fortilens-syslog:" + suffix: OLD_SYSLOG,
+        }
+        self.containers = {
+            s: self.tags.get(self.references[s]) for s in self.active if s in self.references
+        }
+        self.builds = 0
 
     def _maybe_fail(self, name):
         if self.fail == name:
@@ -44,21 +72,38 @@ class FakeHost:
     def running(self):
         return set(self.active)
 
+    def image_reference(self, service):
+        return self.references.get(service)
+
+    def image_id(self, image):
+        return self.tags.get(image, image if image in self.tags.values() else None)
+
     def image_exists(self, image):
-        return True
+        return self.image_id(image) is not None
 
     def tag(self, source, target):
         self.calls.append(("tag", source, target))
+        if not self.image_exists(source):
+            raise upgrade.UpgradeError("A host operation failed: docker image tag.")
+        self.tags[target] = self.image_id(source)
 
     def image_tags(self, repository):
         self._maybe_fail("image_tags")
-        return [image for image in self.images if image.startswith(repository + ":")]
+        names = sorted(set(self.images) | set(self.tags))
+        return [image for image in names if image.startswith(repository + ":")]
 
     def untag(self, image):
         self.calls.append(("untag", image))
+        self.tags.pop(image, None)
 
     def compose(self, *args, **kwargs):
         self.calls.append(("compose",) + args)
+        if args[0] == "up":
+            service = args[-1]
+            if "--build" in args:
+                self.builds += 1
+                self.tags[self.references[service]] = "sha256:%064x" % (0xB00 + self.builds)
+            self.containers[service] = self.tags[self.references[service]]
 
     def wait_healthy(self, service):
         self.calls.append(("healthy", service))
@@ -181,14 +226,16 @@ class UpgradeTests(unittest.TestCase):
                 ("compose", "up", "-d", "--no-deps", "--force-recreate", "fortilens-portal"),
             ],
         )
-        self.assertIn(
-            (
-                "tag",
-                "fortilens-usage:fortilens-test",
-                "fortilens-usage:fortilens-test-pre-" + journal["id"],
-            ),
-            host.calls,
+        # The image the worker ran is kept under the backup name and recorded.
+        self.assertEqual(
+            host.tags["fortilens-usage:fortilens-test-pre-" + journal["id"]], OLD_USAGE
         )
+        self.assertEqual(
+            journal["images"],
+            {"usage": {"image": "fortilens-usage:fortilens-test", "id": OLD_USAGE}},
+        )
+        self.assertNotEqual(host.containers["fortilens-usage"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-portal"], host.containers["fortilens-usage"])
         stops = host.calls.index(("systemctl", "stop", "fortilens-web", "fortilens-helper"))
         self.assertLess(
             stops, host.calls.index(("systemctl", "start", "fortilens-helper", "fortilens-web"))
@@ -240,15 +287,57 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(json.loads((self.prefix / "installation.json").read_text()), self.old_meta)
         journal = self.journal()
         self.assertEqual((journal["status"], journal["failed_step"]), ("FAILED", "services"))
-        self.assertIn(
-            (
-                "tag",
-                "fortilens-usage:fortilens-test-pre-" + journal["id"],
-                "fortilens-usage:fortilens-test",
-            ),
-            host.calls,
-        )
+        self.assertIn(("tag", OLD_USAGE, "fortilens-usage:fortilens-test"), host.calls)
+        self.assertEqual(host.tags["fortilens-usage:fortilens-test"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-usage"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-portal"], OLD_USAGE)
         self.assertEqual(host.calls[-1], ("web",))
+
+    def test_an_adopted_stack_keeps_and_restores_its_local_image(self):
+        host = FakeHost(self.registry, fail="healthy:fortilens-usage", local=True)
+        with self.assertRaisesRegex(SystemExit, "previous version was restored"):
+            upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        label = self.journal()["id"]
+        self.assertEqual(host.tags["fortilens-usage:fortilens-test-pre-" + label], OLD_USAGE)
+        # The build moved `:local` to the new image; the restore moves it back.
+        self.assertEqual(host.tags["fortilens-usage:local"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-usage"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-portal"], OLD_USAGE)
+
+    def test_a_rollback_returns_an_adopted_stack_to_its_previous_image(self):
+        host = FakeHost(self.registry, local=True)
+        upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        self.assertNotEqual(host.containers["fortilens-usage"], OLD_USAGE)
+        upgrade.rollback(self.prefix, host=host)
+        self.assertEqual(host.tags["fortilens-usage:local"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-usage"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-portal"], OLD_USAGE)
+
+    def test_an_image_that_cannot_be_found_refuses_the_upgrade_before_any_change(self):
+        for missing in ("name", "image"):
+            host = FakeHost(self.registry, local=True)
+            if missing == "name":
+                del host.references["fortilens-usage"]
+            else:
+                del host.tags["fortilens-usage:local"]
+            with self.subTest(missing=missing):
+                with self.assertRaisesRegex(SystemExit, "Nothing was changed"):
+                    upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+                self.assertEqual(
+                    (self.prefix / "src/management/app.py").read_text(), "# previous version\n"
+                )
+                self.assertFalse((self.control / "upgrades").exists())
+                self.assertFalse([c for c in host.calls if c[0] in ("compose", "tag")])
+
+    def test_a_journal_from_an_earlier_version_restores_the_project_image(self):
+        host = FakeHost(self.registry)
+        upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        journal = self.journal()
+        del journal["images"]
+        upgrade.write_journal(self.control, journal)
+        upgrade.rollback(self.prefix, host=host)
+        self.assertEqual(host.tags["fortilens-usage:fortilens-test"], OLD_USAGE)
+        self.assertEqual(host.containers["fortilens-usage"], OLD_USAGE)
 
     def test_changed_requirements_swap_the_environment_and_rollback_returns_it(self):
         (self.prefix / "src/management/requirements.txt").write_text("fastapi==0.0.1\n")

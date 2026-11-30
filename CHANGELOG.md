@@ -79,6 +79,11 @@
   later Application Control or Web Filter record for the same session counted
   its bytes for the site a second time, and later traffic of the session was
   not counted for the site.
+- `install.sh --upgrade` keeps the accounting and syslog images of a stack
+  adopted from the command line, which names them `:local`, and a failed
+  upgrade or `--rollback-upgrade` returns to them. No copy was kept, so a
+  rollback ran the new image beside the previous code and still reported
+  success. The upgrade refuses to start when it cannot find an image to keep.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

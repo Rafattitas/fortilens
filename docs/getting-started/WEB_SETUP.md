@@ -374,8 +374,10 @@ The upgrade:
 1. Refuses to start while a console deployment or an earlier upgrade is
    unfinished, or when less than 1 GiB is free.
 2. Saves the current management source, `installation.json` and any service code
-   it will replace under `/var/lib/fortilens/control/upgrades/<time>/`, and tags
-   the current accounting and syslog images as `-pre-<time>`.
+   it will replace under `/var/lib/fortilens/control/upgrades/<time>/`. It keeps
+   the image of each accounting and syslog service it will rebuild, tagged
+   `-pre-<time>`, also when an adopted stack names it `:local`. It refuses to
+   start when it cannot find such an image.
 3. Replaces the allowlisted management source. It builds a new virtual
    environment only when `management/requirements.txt` changed. It then restarts
    both management units and waits for the web health check.

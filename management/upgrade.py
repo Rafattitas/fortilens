@@ -200,6 +200,22 @@ class Host:
     def services(self):
         return set(self.compose("config", "--services", timeout=60).stdout.split())
 
+    def image_reference(self, service):
+        """The image name Compose gives a service, or None when it sets none."""
+        try:
+            config = json.loads(self.compose("config", "--format", "json", timeout=60).stdout)
+            image = config["services"][service].get("image")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return image if isinstance(image, str) else None
+
+    def image_id(self, image):
+        result = self.run(
+            "docker", "image", "inspect", "--format", "{{.Id}}", image, check=False, timeout=60
+        )
+        identity = result.stdout.strip()
+        return identity if result.returncode == 0 and identity.startswith("sha256:") else None
+
     def running(self):
         # A disabled collector keeps its Compose definition but is stopped.
         result = self.compose(
@@ -328,25 +344,64 @@ def copy_like(target, data):
     install.put(target, data, mode=info.st_mode & 0o777, uid=info.st_uid, gid=info.st_gid)
 
 
-def refresh_stack(host, source, stack, changes, project, label, running):
+def repository(image):
+    """An image name without its tag."""
+    name, _, tag = image.rpartition(":")
+    return name if name and "/" not in tag else image
+
+
+def backup_name(image, project, label):
+    return repository(image) + ":" + project + "-pre-" + label
+
+
+def saved_images(host, changes, running):
+    """The image of each service the upgrade will rebuild, by stack directory.
+
+    A web installation names these images after its project; a stack adopted
+    from the command line names them `fortilens-usage:local` and
+    `fortilens-syslog:local`. The name is read from Compose and the image it
+    points to now is recorded, so a restore can return the name to it. Refuses,
+    before anything is changed, when such an image cannot be found.
+    """
+    available = host.services()
+    images = {}
+    for directory in affected(changes):
+        built = next((s for s in SERVICES[directory] if s in available), None)
+        if built is None or built not in running:
+            continue
+        image = host.image_reference(built)
+        identity = host.image_id(image) if image and "@" not in image else None
+        if not identity:
+            raise UpgradeError(
+                "The current image of the "
+                + built
+                + " service could not be found, so it cannot be kept for a rollback."
+                " Nothing was changed."
+            )
+        images[directory] = {"image": image, "id": identity}
+    return images
+
+
+def refresh_stack(host, source, stack, changes, project, label, running, images):
     """Copy new code into the stack, then rebuild only affected running services.
 
     A stopped service (a disabled collector keeps its definition) receives the
     new code but stays stopped; enabling it later in the console builds it.
-    Returns the stack directories whose services were rebuilt.
+    `images` (from saved_images) are tagged `-pre-<label>` first so they are
+    kept. Returns the stack directories whose services were rebuilt.
     """
     available = host.services()
     refreshed = []
-    for directory in affected(changes):
-        image = IMAGES[directory] + ":" + project
-        if host.image_exists(image):
-            host.tag(image, image + "-pre-" + label)
+    for directory, saved in sorted(images.items()):
+        host.tag(saved["id"], backup_name(saved["image"], project, label))
     for relative in changes:
         copy_like(Path(stack) / relative, (Path(source) / STACK_CODE[relative]).read_bytes())
     for directory in affected(changes):
         built, *shared = [s for s in SERVICES[directory] if s in available] or [None]
         if built is None or built not in running:
             continue
+        if directory not in images:
+            raise UpgradeError("The " + built + " image was not saved; it is not rebuilt.")
         host.compose("up", "-d", "--no-deps", "--build", "--force-recreate", built)
         host.wait_healthy(built)
         for service in shared:
@@ -358,7 +413,7 @@ def refresh_stack(host, source, stack, changes, project, label, running):
     return refreshed
 
 
-def prune_previous_images(host, project, keep):
+def prune_previous_images(host, project, keep, repositories=()):
     """Remove the image copies kept for upgrades before the one named `keep`.
 
     Every upgrade tags the image it replaces as `-pre-<time>`. Only the latest
@@ -366,9 +421,9 @@ def prune_previous_images(host, project, keep):
     upgrade. Best effort: a failure here never fails a finished upgrade.
     """
     removed = []
-    for repository in sorted(set(IMAGES.values())):
-        pattern = re.compile(re.escape(repository + ":" + project) + r"-pre-(\d{8}T\d{6}Z)")
-        for image in host.image_tags(repository):
+    for name in sorted(set(IMAGES.values()) | set(repositories)):
+        pattern = re.compile(re.escape(name + ":" + project) + r"-pre-(\d{8}T\d{6}Z)")
+        for image in host.image_tags(name):
             match = pattern.fullmatch(image)
             if match and match.group(1) != keep:
                 host.untag(image)
@@ -387,10 +442,22 @@ def restore_stack(host, stack, folder, journal):
             copy_like(Path(stack) / relative, saved.read_bytes())
     project = host.registry["project"]
     for directory in affected(journal.get("stack", [])):
-        image = IMAGES[directory] + ":" + project
-        previous = image + "-pre-" + journal["id"]
-        if host.image_exists(previous):
-            host.tag(previous, image)
+        if "images" in journal:
+            saved = journal["images"].get(directory)
+            if saved:
+                if not host.image_exists(saved["id"]):
+                    raise UpgradeError(
+                        "The image saved before the upgrade for "
+                        + saved["image"]
+                        + " no longer exists, so its service cannot be returned to it."
+                    )
+                host.tag(saved["id"], saved["image"])
+        else:
+            # Journals from before the image was recorded name it after the project.
+            image = IMAGES[directory] + ":" + project
+            previous = image + "-pre-" + journal["id"]
+            if host.image_exists(previous):
+                host.tag(previous, image)
         for service in [s for s in SERVICES[directory] if s in available and s in running]:
             host.compose("up", "-d", "--no-deps", "--force-recreate", service, timeout=300)
             host.wait_healthy(service)
@@ -459,6 +526,8 @@ def upgrade(source, prefix, host=None, now=None):
             raise UpgradeError(
                 "Less than 1 GiB is free for the backup and image build. Free space first; nothing was changed."
             )
+    running = host.running()
+    images = saved_images(host, changes, running)
     label = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
     folder = control / "upgrades" / label
     if folder.exists():
@@ -483,7 +552,8 @@ def upgrade(source, prefix, host=None, now=None):
         "to": digest(json.dumps(new, sort_keys=True).encode()),
         "requirements_changed": requirements_changed,
         "stack": changes,
-        "running": sorted(host.running()),
+        "running": sorted(running),
+        "images": images,
         "step": "prepare",
     }
     write_journal(control, journal)
@@ -508,7 +578,7 @@ def upgrade(source, prefix, host=None, now=None):
         journal["step"] = "services"
         write_journal(control, journal)
         refreshed = refresh_stack(
-            host, source, stack, changes, registry["project"], label, set(journal["running"])
+            host, source, stack, changes, registry["project"], label, running, images
         )
         install.put(prefix / "installation.json", json.dumps({**meta, "source": new}, indent=2))
     except BaseException as failure:
@@ -534,7 +604,9 @@ def upgrade(source, prefix, host=None, now=None):
     journal["step"] = "done"
     write_journal(control, journal)
     try:
-        prune_previous_images(host, registry["project"], label)
+        prune_previous_images(
+            host, registry["project"], label, [repository(s["image"]) for s in images.values()]
+        )
     except (Exception, UpgradeError):
         # The upgrade is complete; a host error (UpgradeError is a SystemExit)
         # while tidying old image names must not turn it into a failure.
