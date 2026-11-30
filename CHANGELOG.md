@@ -92,6 +92,11 @@
   step that fails no longer leaves the management console stopped. An
   interruption while the management environment was being replaced left none
   to start; the previous one is now put back.
+- `install.sh` with an HTTPS certificate chain that does not include its root,
+  such as the `fullchain.pem` of a public CA, passes its readiness check. On
+  Python before 3.13 (Ubuntu 24.04 has 3.12) the check verified only a
+  self-signed certificate, so the installation was never recorded as finished
+  and an upgrade and its restore both failed.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

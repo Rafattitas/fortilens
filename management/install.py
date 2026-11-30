@@ -197,6 +197,20 @@ def source_files(source):
     return result
 
 
+def probe_context(cafile):
+    """TLS settings for the readiness check of the installed certificate.
+
+    The file may hold the certificate and its intermediates without the root,
+    as a fullchain from a public CA does. Before Python 3.13, OpenSSL accepts
+    such a chain only when partial chains are allowed; the system roots are
+    trusted too. The host name is still checked.
+    """
+    context = ssl.create_default_context(cafile=cafile)
+    context.load_default_certs()
+    context.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    return context
+
+
 def wait_web(bind, port, origin, tls):
     parsed = urlsplit(origin)
     address = "127.0.0.1" if bind == "0.0.0.0" else "::1" if bind == "::" else bind
@@ -204,7 +218,7 @@ def wait_web(bind, port, origin, tls):
         conn = None
         try:
             if tls:
-                context = ssl.create_default_context(cafile="/etc/fortilens/tls.crt")
+                context = probe_context("/etc/fortilens/tls.crt")
 
                 class LocalTLS(http.client.HTTPSConnection):
                     def connect(self):
