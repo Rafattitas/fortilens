@@ -120,6 +120,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-venv
+      - name: Mark this runner as a disposable test VM
+        if: matrix.scenario == 'ubuntu-installer'
+        # integration_management.py --installed deletes the registered project's
+        # volumes at the end and refuses to run without this marker.
+        run: sudo touch /run/fortilens-disposable-ci-vm
       - name: Bootstrap twice from the packaged executable installer
         if: matrix.scenario == 'ubuntu-installer'
         shell: bash

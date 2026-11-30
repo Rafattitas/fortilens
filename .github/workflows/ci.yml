@@ -187,6 +187,10 @@ jobs:
           sudo ./install.sh > "$RUNNER_TEMP/fortilens-install-repeat.log"
           sudo systemctl is-active --quiet fortilens-helper fortilens-web
           test "$(id -nG fortilens | tr ' ' '\n' | grep -c '^docker$')" = 0
+      - name: Mark this runner as a disposable test VM
+        # integration_management.py --installed deletes the registered project's
+        # volumes at the end and refuses to run without this marker.
+        run: sudo touch /run/fortilens-disposable-ci-vm
       - name: Accept actual host services and disposable monitoring deployment
         run: sudo env GITHUB_ACTIONS=true /opt/fortilens/venv/bin/python tests/integration/integration_management.py --installed
       - name: Upgrade to a changed source, then roll back

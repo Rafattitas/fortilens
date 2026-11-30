@@ -130,6 +130,11 @@
   three Dockerfiles. The repository governance guide records the version of
   each image `compose.json` pins by digest, as far as the repository shows it,
   and how to scan the images by hand; a test checks every digest is listed.
+- `integration_management.py --installed`, whose teardown deletes the
+  registered project's volumes, also requires a marker file that only the CI
+  workflow writes, and refuses a project that already has volumes. It checked
+  only `GITHUB_ACTIONS=true` and root, so the CI command copied onto a newly
+  installed server could delete its stack's volumes.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

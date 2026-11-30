@@ -1998,5 +1998,66 @@ class ManagementTests(unittest.TestCase):
         self.assertFalse(c.view()["secret_status"]["api_token_present"])
 
 
+@unittest.skipUnless(hasattr(os, "geteuid"), "The installed acceptance runs on Linux")
+class InstalledAcceptanceGuardTests(unittest.TestCase):
+    """--installed tears down the registered project, so it must refuse real hosts."""
+
+    def setUp(self):
+        import importlib.util
+
+        path = ROOT / "tests/integration/integration_management.py"
+        spec = importlib.util.spec_from_file_location("integration_management_guard", path)
+        self.lab = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.lab)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.marker = self.base / "fortilens-disposable-ci-vm"
+        self.marker.touch()
+        registry = self.base / "registry.json"
+        registry.write_text(json.dumps({"project": "fortilens"}))
+        self.volumes = ""
+        self.listed = []
+
+        def run(*args):
+            self.listed.append(args)
+            return self.volumes
+
+        for patcher in (
+            patch.object(self.lab, "DISPOSABLE", self.marker),
+            patch.object(self.lab, "REGISTRY", str(registry)),
+            patch.object(self.lab, "run", run),
+            patch.object(self.lab.os, "geteuid", return_value=0),
+            patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_runs_only_as_root_on_a_marked_actions_vm(self):
+        self.assertIsNone(self.lab.installed_refusal())
+        self.assertEqual(self.listed[0][:3], ("docker", "volume", "ls"))
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": ""}):
+            self.assertIn("GitHub Actions", self.lab.installed_refusal())
+        with patch.object(self.lab.os, "geteuid", return_value=1000):
+            self.assertIn("root", self.lab.installed_refusal())
+        self.marker.unlink()
+        self.assertIn("wrote", self.lab.installed_refusal())
+        # A link to some other file is not the marker the workflow wrote.
+        other = self.base / "other"
+        other.touch()
+        self.marker.symlink_to(other)
+        self.assertIn("wrote", self.lab.installed_refusal())
+
+    def test_refuses_a_project_that_already_has_volumes(self):
+        self.volumes = "fortilens-other_data\tfortilens-other\nunrelated\t"
+        self.assertIsNone(self.lab.installed_refusal())
+        for listing in ("fortilens_usage-data\tfortilens", "fortilens_grafana-data\t"):
+            with self.subTest(listing=listing):
+                self.volumes = "unrelated\t\n" + listing
+                refusal = self.lab.installed_refusal()
+                self.assertIn("already has volumes", refusal)
+                self.assertIn(listing.split("\t")[0], refusal)
+
+
 if __name__ == "__main__":
     unittest.main()
