@@ -3005,7 +3005,13 @@ function selectApplications(app, category) {
   s.category = category;
   loadApplications();
 }
+// A line's counters give no rate after a counter reset or when the FortiGate did not report
+// the interface. That is unknown, never 0 bps.
+const NOT_MEASURED = 'Not measured';
+const NOT_MEASURED_NOTE =
+  'Not measured: no rate from this line’s interface counters, for example after a counter reset or when the FortiGate did not report the interface.';
 function rate(bits) {
+  if (bits === null || bits === undefined) return NOT_MEASURED;
   if (!(bits > 0)) return '0 bps';
   const units = ['bps', 'kbps', 'Mbps', 'Gbps'];
   let value = bits,
@@ -3030,13 +3036,16 @@ function liveBars(target, rows, label, empty, note) {
     down.style.width = (100 * (x.download_bps || 0)) / top + '%';
     up.style.width = (100 * (x.upload_bps || 0)) / top + '%';
     track.append(down, up);
-    track.title = 'Download ' + rate(x.download_bps) + ', upload ' + rate(x.upload_bps);
+    track.title =
+      x.download_bps == null
+        ? NOT_MEASURED_NOTE
+        : 'Download ' + rate(x.download_bps) + ', upload ' + rate(x.upload_bps);
     row.append(
       name,
       track,
       element(
         'span',
-        (x.download_bps == null ? 'Measuring' : rate(x.download_bps + x.upload_bps)) +
+        (x.download_bps == null ? NOT_MEASURED : rate(x.download_bps + x.upload_bps)) +
           (note ? note(x) : ''),
         'apps-value'
       )
@@ -3171,11 +3180,14 @@ function lineTiles(r, names, selected, choose) {
       downPct = pct(down, speed.down_mbps),
       upPct = pct(up, speed.up_mbps);
     if (Math.max(downPct || 0, upPct || 0) >= 90) head.append(badge('Full', 'bad'));
-    const value = (bps, mbps) => rate(bps) + (mbps ? ' of ' + number(mbps) : '');
+    const value = (bps, mbps) =>
+      bps == null ? NOT_MEASURED : rate(bps) + (mbps ? ' of ' + number(mbps) : '');
+    if (link && link.download_bps == null) tile.title = NOT_MEASURED_NOTE;
     const devices = name
       ? r.devices.filter(d => d.lines && d.lines[name]).length
       : t.devices,
-      sessions = name ? link.sessions_now : t.sessions;
+      sessions = name ? link.sessions_now : t.sessions,
+      measured = name ? '' : measuredNote(r);
     tile.append(
       head,
       meter('↓', value(down, speed.down_mbps), downPct, 'down'),
@@ -3186,7 +3198,8 @@ function lineTiles(r, names, selected, choose) {
           ' device' +
           (devices === 1 ? '' : 's') +
           (sessions == null ? '' : ' · ' + number(Math.round(sessions)) + ' sessions') +
-          (name && !speed.up_mbps ? ' · speed not set' : ''),
+          (name && !speed.up_mbps ? ' · speed not set' : '') +
+          (measured ? ' · ' + measured : ''),
         'tile-foot'
       )
     );
@@ -3224,8 +3237,20 @@ function lineButtons(target, names, selected, choose, all) {
   }
   box.hidden = !names.length;
 }
+function lineNames(r) {
+  return [...new Set([...r.links.map(l => l.interface), ...(r.wan_interfaces || [])])];
+}
+// The all-lines totals from interface counters add only the lines with a rate.
+function measuredNote(r) {
+  if (r.totals_source !== 'INTERFACE_COUNTERS') return '';
+  const names = lineNames(r),
+    measured = names.filter(name =>
+      r.links.some(l => l.interface === name && l.download_bps != null)
+    ).length;
+  return measured < names.length ? measured + ' of ' + names.length + ' lines measured' : '';
+}
 function renderLive(r) {
-  const names = [...new Set([...r.links.map(l => l.interface), ...(r.wan_interfaces || [])])];
+  const names = lineNames(r);
   if (state.liveLine && !names.includes(state.liveLine)) state.liveLine = '';
   const line = state.liveLine || '';
   lineTiles(r, names, line, name => {
@@ -3245,13 +3270,15 @@ function renderLive(r) {
 }
 function renderLiveTotals(r) {
   const t = r.totals,
-    first = r.devices[0];
+    first = r.devices[0],
+    measured = measuredNote(r),
+    links = 'WAN links' + (measured ? ' (' + measured + ')' : '');
   $('live-stats').replaceChildren(
     stat(
       'Download now',
       rate(t.download_bps),
       r.totals_source === 'INTERFACE_COUNTERS'
-        ? 'WAN links · ' + rate(r.listed.download_bps) + ' from listed devices'
+        ? links + ' · ' + rate(r.listed.download_bps) + ' from listed devices'
         : 'Listed devices only',
       'blue'
     ),
@@ -3259,7 +3286,7 @@ function renderLiveTotals(r) {
       'Upload now',
       rate(t.upload_bps),
       r.totals_source === 'INTERFACE_COUNTERS'
-        ? 'WAN links · ' + rate(r.listed.upload_bps) + ' from listed devices'
+        ? links + ' · ' + rate(r.listed.upload_bps) + ' from listed devices'
         : 'Listed devices only',
       'purple'
     ),

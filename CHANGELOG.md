@@ -139,6 +139,10 @@
   previous period's rows stayed. Rows are now dimmed while the new reply
   loads and cleared when it fails, and the VLAN filter lists the FortiGate's
   VLANs when one of these pages is opened directly.
+- **Live usage** shows "Not measured" for a line whose interface counters gave
+  no rate, for example after a counter reset. Its tile read "0 bps" while the
+  link list said "Measuring". The all-lines figures, which add only the
+  measured lines, now say so, for example "1 of 2 lines measured".
 
 ### Internal
 

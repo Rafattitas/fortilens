@@ -17,9 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
 
 
-def run_harness(test, harness, names, **config):
+def page_slice(page, start, end):
+    """Top-level constants the functions use, from one marker to the next."""
+    begin = page.index(start)
+    return page[begin : page.index(end, begin)]
+
+
+def run_harness(test, harness, names, *, slices=(), **config):
     page = (ROOT / "portable/reporting.html").read_text(encoding="utf-8")
-    source = "\n".join(function_source(page, name) for name in names)
+    source = "\n".join(
+        [page_slice(page, *markers) for markers in slices]
+        + [function_source(page, name) for name in names]
+    )
     result = subprocess.run(
         [NODE, "-e", harness],
         input=json.dumps({"source": source, **config}),
@@ -31,6 +40,109 @@ def run_harness(test, harness, names, **config):
     test.assertEqual(result.returncode, 0, result.stderr)
     test.assertEqual(result.stdout, "PASS")
 
+
+# A small stand-in for the page's document: elements, text, ids, data keys and
+# focus. Run first in the same context, so the page's functions find it.
+DOM = r"""
+class TextNode{constructor(text){this.data=String(text);this.parentNode=null}get textContent(){return this.data}}
+class Element{
+ constructor(tag){Object.assign(this,{tagName:tag.toUpperCase(),childNodes:[],parentNode:null,dataset:{},
+  attributes:{},hidden:false,disabled:false,style:{},className:'',listeners:{},id:'',value:'',title:'',type:''})}
+ get classList(){const self=this,list=()=>self.className.split(/\s+/).filter(Boolean);
+  return {contains:c=>list().includes(c),add:(...c)=>{self.className=[...new Set([...list(),...c])].join(' ')},
+   remove:(...c)=>{self.className=list().filter(x=>!c.includes(x)).join(' ')},
+   toggle(c,on=!list().includes(c)){on?this.add(c):this.remove(c);return on}}}
+ get children(){return this.childNodes.filter(n=>n instanceof Element)}
+ get firstChild(){return this.childNodes[0]||null}
+ get lastChild(){return this.childNodes.at(-1)||null}
+ get options(){return this.children.filter(c=>c.tagName==='OPTION')}
+ get textContent(){return this.childNodes.map(n=>n.textContent).join('')}
+ set textContent(text){this.replaceChildren();if(text!==''&&text!==null&&text!==undefined)this.append(String(text))}
+ append(...nodes){for(let n of nodes){if(!(n instanceof Element||n instanceof TextNode))n=new TextNode(n);
+  if(n.parentNode)n.parentNode.childNodes=n.parentNode.childNodes.filter(c=>c!==n);
+  n.parentNode=this;this.childNodes.push(n)}}
+ replaceChildren(...nodes){for(const n of this.childNodes)n.parentNode=null;this.childNodes=[];this.append(...nodes)}
+ contains(n){for(;n;n=n.parentNode)if(n===this)return true;return false}
+ get isConnected(){let n=this;while(n.parentNode)n=n.parentNode;return n===document.documentElement}
+ setAttribute(k,v){this.attributes[k]=String(v)}
+ getAttribute(k){return Object.hasOwn(this.attributes,k)?this.attributes[k]:null}
+ removeAttribute(k){delete this.attributes[k]}
+ hasAttribute(k){return Object.hasOwn(this.attributes,k)}
+ addEventListener(type,f){(this.listeners[type]||=[]).push(f)}
+ click(){for(const f of this.listeners.click||[])f({target:this})}
+ focus(options){document.focused=this;this.focusOptions=options}
+ close(){this.open=false}
+ descendants(){return this.children.flatMap(c=>[c,...c.descendants()])}
+ querySelectorAll(selector){
+  const data=/^\[data-([a-z-]+)\]$/.exec(selector);
+  if(data){const key=data[1].replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
+   return this.descendants().filter(e=>Object.hasOwn(e.dataset,key))}
+  return this.descendants().filter(e=>e.tagName===selector.toUpperCase());
+ }
+ closest(tag){for(let n=this;n;n=n.parentNode)if(n.tagName===tag.toUpperCase())return n;return null}
+}
+globalThis.document={hidden:false,focused:null,documentElement:new Element('html'),body:new Element('body'),
+ createElement:tag=>new Element(tag),createTextNode:text=>new TextNode(text),
+ get activeElement(){return this.focused&&this.focused.isConnected?this.focused:this.body},
+ querySelectorAll(s){return this.documentElement.querySelectorAll(s)},
+ getElementById(id){return this.documentElement.descendants().find(e=>e.id===id)||null}};
+document.documentElement.append(document.body);
+// An id the test did not place is made on first use, like the page's static elements.
+globalThis.$=id=>document.getElementById(id)||(()=>{const e=new Element('div');e.id=id;document.body.append(e);return e})();
+globalThis.Element=Element;
+"""
+
+# The page's formatting helpers and the element() builder are constants, not functions.
+FORMATTERS = ("const bytes = n =>", "function message(")
+
+RATE_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
+process.stdin.on('end',()=>{
+ const config=JSON.parse(input),c={state:{}};
+ vm.createContext(c);vm.runInContext(config.dom+'\n'+config.source,c);
+ try{
+  const $=c.$;
+  assert.equal(c.rate(null),'Not measured');assert.equal(c.rate(undefined),'Not measured');
+  assert.equal(c.rate(0),'0 bps');assert.equal(c.rate(1500),'1.5 kbps');
+  const link=(name,down,up)=>({interface:name,download_bps:down,upload_bps:up,
+   sessions_now:down==null?null:12,speed:{down_mbps:100,up_mbps:20}});
+  const live=links=>({totals:{download_bps:5e6,upload_bps:1e6,devices:2,sessions:12},
+   totals_source:'INTERFACE_COUNTERS',listed:{download_bps:4e6,upload_bps:5e5},links,
+   wan_interfaces:links.map(l=>l.interface),devices:[]});
+  // After a counter reset a line has no rate: it reads "Not measured", never "0 bps",
+  // and the all-lines figures say they leave it out.
+  let r=live([link('uplink-a',5e6,1e6),link('uplink-b',null,null)]);
+  c.lineTiles(r,c.lineNames(r),'',()=>{});
+  const tiles=$('live-lines').children;
+  assert.equal(tiles.length,3);
+  assert.match(tiles[2].textContent,/↓Not measured↑Not measured/);
+  assert(!tiles[2].textContent.includes('bps'),tiles[2].textContent);
+  assert.match(tiles[2].title,/^Not measured: /);
+  assert.match(tiles[1].textContent,/↓5\.0 Mbps of 100/);assert.equal(tiles[1].title,'');
+  assert.match(tiles[0].textContent,/ · 1 of 2 lines measured$/);
+  c.renderLiveTotals(r);
+  assert.match($('live-stats').textContent,/WAN links \(1 of 2 lines measured\) · 4\.0 Mbps from listed devices/);
+  c.liveBars('live-links',r.links,l=>l.interface);
+  const bars=$('live-links').children;
+  assert.match(bars[1].textContent,/Not measured$/);
+  assert.match(bars[1].children[1].title,/^Not measured: /);
+  assert.equal(bars[0].children[1].title,'Download 5.0 Mbps, upload 1.0 Mbps');
+  // A measured zero stays 0 bps, and with every line measured there is no note.
+  r=live([link('uplink-a',5e6,1e6),link('uplink-b',0,0)]);
+  c.lineTiles(r,c.lineNames(r),'',()=>{});c.renderLiveTotals(r);
+  assert.match($('live-lines').children[2].textContent,/↓0 bps of 100/);
+  assert(!$('live-lines').textContent.includes('measured'));
+  assert(!$('live-stats').textContent.includes('measured'));
+  // Totals from listed devices already say so; no line count is added.
+  r=live([link('uplink-a',5e6,1e6)]);r.totals_source='LISTED_SESSIONS';r.wan_interfaces.push('uplink-b');
+  assert.equal(c.measuredNote(r),'');
+  c.lineTiles(r,c.lineNames(r),'',()=>{});
+  assert.match($('live-lines').children[2].textContent,/↓Not measured/);
+  process.stdout.write('PASS');
+ }catch(error){process.stderr.write(error.stack);process.exitCode=1}
+});
+"""
 
 VIEW_HARNESS = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm');
@@ -172,6 +284,30 @@ class ViewDataTests(unittest.TestCase):
                     view=view,
                     section="stats",
                 )
+
+
+@unittest.skipUnless(NODE, "Report page view tests require development-only Node.js.")
+class LiveRateTests(unittest.TestCase):
+    """A line without a counter rate is unknown, not 0 bps."""
+
+    def test_an_unmeasured_line_reads_not_measured_and_the_total_says_so(self):
+        run_harness(
+            self,
+            RATE_HARNESS,
+            (
+                "rate",
+                "liveBars",
+                "meter",
+                "badge",
+                "stat",
+                "lineTiles",
+                "lineNames",
+                "measuredNote",
+                "renderLiveTotals",
+            ),
+            slices=(FORMATTERS, ("const NOT_MEASURED = ", "function rate(")),
+            dom=DOM,
+        )
 
 
 if __name__ == "__main__":
