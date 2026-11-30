@@ -1019,7 +1019,8 @@ class CompactVersionTwoTests(unittest.TestCase):
         self.assertEqual(result["unsupported_records_counted_not_stored"], 10)
         self.assertEqual(
             set(result["verified"]),
-            {"deliveries", "daily", "quality", "state", "events", "facts", "reports"},
+            {"deliveries", "daily", "quality", "state", "events", "facts", "reports"}
+            | {"app_catalog", "app_daily", "device_profile", "session_site", "site_daily"},
         )
         with self.assertRaises(MigrationError):
             slim(self.compact_path, destination, min_free_bytes=0)

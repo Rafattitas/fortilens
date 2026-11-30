@@ -65,6 +65,11 @@
   stopped all usage accounting: every batch was refused and read again. Such a
   session now keeps its older records as counted and derives only its newest
   10,000 again. Its records are flagged and the processing details count it.
+- The offline copy to compact storage (`accounting_migrate.py`) copies and
+  verifies the application, website and device-profile tables too. It left them
+  out while still reporting the copy as verified, so after switching to the
+  copy past Applications were empty and Websites coverage showed 0. A table it
+  does not know now stops the copy. `--slim` verifies these tables as well.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

@@ -45,11 +45,39 @@ def _require_unused_destination(destination):
         raise MigrationError("The destination and its sidecars must be new, separate files")
 
 
+LEDGER_TABLES = ("events", "facts", "deliveries")
+
+
+def summary_tables(db):
+    """Every table beside the ledger: daily, quality, state and the derived ones."""
+    return [
+        r[0]
+        for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+            "AND name NOT LIKE 'compact_%' ORDER BY name"
+        )
+        if r[0] not in LEDGER_TABLES
+    ]
+
+
+def _columns(db, table):
+    return [r[1] for r in db.execute('PRAGMA table_info("' + table + '")')]
+
+
+def _key_order(db, table):
+    """The table's primary key columns, or every column, as an ORDER BY list."""
+    columns = list(db.execute('PRAGMA table_info("' + table + '")'))
+    if not columns:
+        raise MigrationError("Unknown migration table")
+    key = [r[1] for r in sorted(columns, key=lambda r: r[5]) if r[5]]
+    return ",".join('"' + name + '"' for name in key or [r[1] for r in columns])
+
+
 def logical_rows(db, ledger, table):
     """Stream a deterministic logical representation, including legacy row order."""
-    if table in ("daily", "quality", "state"):
-        order = {"daily": "day,device,vlan", "quality": "day,classification", "state": "key"}[table]
-        yield from (tuple(r) for r in db.execute("SELECT * FROM " + table + " ORDER BY " + order))
+    if table not in LEDGER_TABLES:
+        order = _key_order(db, table)
+        yield from (tuple(r) for r in db.execute('SELECT * FROM "' + table + '" ORDER BY ' + order))
     elif ledger.format == "legacy":
         for r in db.execute("SELECT * FROM " + table + " ORDER BY rowid"):
             yield (*r[:3], json.loads(r[3])) if table != "deliveries" else tuple(r)
@@ -61,13 +89,11 @@ def logical_rows(db, ledger, table):
         for r in db.execute(ledger.FACT_SELECT + " ORDER BY f.id"):
             fact = ledger._decode_fact(r)
             yield fact["uid"], r["event_session"].hex(), fact["event_ns"], fact
-    elif table == "deliveries":
+    else:
         for r in db.execute(
             "SELECT uid,event_hash,invalid,stamp FROM compact_deliveries ORDER BY rowid"
         ):
             yield r[0].hex(), "invalid" if r[2] else r[1].hex(), r[3]
-    else:
-        raise MigrationError("Unknown migration table")
 
 
 def fingerprint_rows(rows):
@@ -110,11 +136,12 @@ def migrate(
         raise MigrationError("Migration verification cannot be disabled")
     if shutil.disk_usage(destination.parent).free < min_free_bytes + 1024**2:
         raise MigrationError("Insufficient destination space for the requested reserve")
+    import accounting
+
     started = time.monotonic()
     src = dst = None
     temporary = None
     published = False
-    tables = ("events", "facts", "deliveries", "daily", "quality", "state")
     counts = {}
 
     def notify(stage, rows=0):
@@ -154,6 +181,22 @@ def migrate(
             "PRAGMA page_size=4096;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA cache_size=-2048;"
         )
         compact = open_ledger(dst, storage_format="compact")
+        with dst:
+            for statement in accounting.DERIVED_SCHEMA:
+                dst.execute(statement)
+        # Every table beside the ledger is copied and verified: Applications,
+        # Websites and device profiles are kept nowhere else. A table this
+        # version does not know is refused rather than left behind.
+        summaries = summary_tables(src)
+        unknown = sorted(set(summaries) - set(summary_tables(dst)))
+        if unknown:
+            raise MigrationError(
+                "The source has tables this version cannot copy: " + ", ".join(unknown)
+            )
+        for table in summaries:
+            if _columns(src, table) != _columns(dst, table):
+                raise MigrationError("The source table layout is not supported: " + table)
+        tables = (*LEDGER_TABLES, *summaries)
         with compact.write_unit():
             for table in tables:
                 count = 0
@@ -453,7 +496,7 @@ def slim(source, destination, *, batch_size=2000, min_free_bytes=2 * 1024**3, pr
         if len(skipped_uids) < removed:
             raise MigrationError("Logical database verification failed")
         verified = {}
-        for table in ("deliveries", "daily", "quality", "state"):
+        for table in ("deliveries", *summary_tables(src)):
             before = fingerprint_rows(logical_rows(src, original, table))
             after = fingerprint_rows(logical_rows(out, compact, table))
             if before != after:

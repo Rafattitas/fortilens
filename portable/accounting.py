@@ -57,6 +57,17 @@ SITE_INDEXES = (
 )
 SITE_DAYS = 90
 SITE_SOURCES = frozenset({"app-ctrl", "webfilter"})
+# Every table and index kept beside the ledger and daily/quality/state. A writer
+# creates them; accounting_migrate.py copies and verifies each of their tables.
+DERIVED_SCHEMA = (
+    APP_SCHEMA,
+    PROFILE_SCHEMA,
+    APP_CATALOG_SCHEMA,
+    SITE_SCHEMA,
+    SESSION_SITE_SCHEMA,
+    *APP_INDEXES,
+    *SITE_INDEXES,
+)
 # Public suffixes under which the registrable name has three labels. A short
 # list, not the full Public Suffix List: other two-level suffixes show one level
 # too short (for example "example.co.xx" as "co.xx").
@@ -1767,12 +1778,7 @@ class Store(StoreReports):
                     "Accounting identity/timezone contract changed; use an explicitly rebuilt database"
                 )
             with self.db:
-                self.db.execute(APP_SCHEMA)
-                self.db.execute(PROFILE_SCHEMA)
-                self.db.execute(APP_CATALOG_SCHEMA)
-                self.db.execute(SITE_SCHEMA)
-                self.db.execute(SESSION_SITE_SCHEMA)
-                for statement in APP_INDEXES + SITE_INDEXES:
+                for statement in DERIVED_SCHEMA:
                     self.db.execute(statement)
                 # Websites are counted from the moment they are switched on. While
                 # off nothing is linked or added, and existing rows simply expire.

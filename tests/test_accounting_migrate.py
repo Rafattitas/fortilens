@@ -80,6 +80,50 @@ class AccountingMigrationTests(unittest.TestCase):
             new.report("2026-10-20T00:00:00Z", "2026-10-21T00:00:00Z"),
         )
 
+    def test_application_website_and_profile_history_is_copied_and_verified(self):
+        config = {**CONFIG, "accounting_websites": True}
+        source, output = self.root / "summaries.sqlite", self.root / "summaries-copy.sqlite"
+        store = Store(source, config, INVENTORY)
+        with store.db:
+            store.set_state("websites_since_ns", 0)
+        site = record("2026-10-20T11:59:59Z", type="utm", subtype="app-ctrl", logid="1059028704")
+        for key in ("sentdelta", "rcvddelta", "duration"):
+            site["fields"].pop(key)
+        site["fields"]["hostname"] = "www.example.com"
+        labels = dict(app="Example", appid="12345", appcat="Video/Audio", apprisk="elevated")
+        labels.update(osname="Synthetic OS", srchwvendor="Synthetic", devtype="Phone")
+        store.ingest([site, record(**labels)], checkpoint=100)
+        store.close()
+        tables = ("app_catalog", "app_daily", "device_profile", "session_site", "site_daily")
+
+        def rows(path):
+            with closing(sqlite3.connect(path)) as db:
+                return {name: sorted(db.execute("SELECT * FROM " + name)) for name in tables}
+
+        expected = rows(source)
+        self.assertTrue(all(expected.values()), "every summary table has rows")
+        result = migrate(source, output, min_free_bytes=0)
+        for table in tables:
+            self.assertEqual(result["verified"][table]["rows"], len(expected[table]), table)
+        self.assertEqual(rows(output), expected)
+        day = ("2026-10-20T00:00:00Z", "2026-10-21T00:00:00Z")
+        old, new = (Store.open_readonly(path, config, INVENTORY) for path in (source, output))
+        self.addCleanup(old.close)
+        self.addCleanup(new.close)
+        self.assertEqual(new.applications(*day), old.applications(*day))
+        later = "2026-10-25T12:00:00Z"
+        self.assertEqual(new.websites(*day, now=later), old.websites(*day, now=later))
+        self.assertEqual(new.websites(*day, now=later)["sites"][0]["site"], "example.com")
+
+    def test_unknown_tables_are_refused_instead_of_dropped(self):
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.execute("CREATE TABLE future_rollup(day TEXT PRIMARY KEY,payload TEXT NOT NULL)")
+            db.execute("INSERT INTO future_rollup VALUES('2026-10-20','{}')")
+        with self.assertRaisesRegex(MigrationError, "future_rollup"):
+            self.run_migration()
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.root.glob(".*building-*")), [])
+
     def test_existing_destination_is_not_overwritten(self):
         self.output.write_bytes(b"keep-existing")
         with self.assertRaises(MigrationError):
