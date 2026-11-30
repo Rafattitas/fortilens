@@ -2360,6 +2360,19 @@ function latest(counter) {
 function invalidate(counter) {
   latest(counter);
 }
+// Redrawing a list replaces its buttons, and keyboard focus would drop to the top of the page.
+// A redrawn control carries data-focus-key; the new control with the same key gets focus back.
+function keyedElement(root, key) {
+  return [...root.querySelectorAll('[data-focus-key]')].find(e => e.dataset.focusKey === key);
+}
+function keepFocus(id, render) {
+  const root = $(id),
+    active = document.activeElement,
+    key = active && root.contains(active) ? active.dataset?.focusKey : undefined;
+  render();
+  if (key === undefined || active.isConnected) return;
+  keyedElement(root, key)?.focus({preventScroll: true});
+}
 function signedOut() {
   clearReportCache();
   stopLive();
@@ -3232,6 +3245,7 @@ function lineTiles(r, names, selected, choose) {
       tile = element('button', undefined, 'line-tile'),
       head = element('span', undefined, 'tile-head');
     tile.type = 'button';
+    tile.dataset.focusKey = 'line:' + name;
     tile.setAttribute('aria-pressed', String(name === selected));
     head.append(element('b', name || 'All lines'));
     const down = link ? link.download_bps : t.download_bps,
@@ -3285,11 +3299,12 @@ function shareCell(text, part, whole, kind) {
   return td;
 }
 function lineButtons(target, names, selected, choose, all) {
-  const box = $(target);
+  const box = typeof target === 'string' ? $(target) : target;
   box.replaceChildren();
   for (const name of all ? ['', ...names] : names) {
     const button = element('button', name || all);
     button.type = 'button';
+    button.dataset.focusKey = 'line:' + name;
     button.classList.toggle('selected', name === selected);
     button.setAttribute('aria-pressed', String(name === selected));
     button.addEventListener('click', () => choose(name));
@@ -3309,7 +3324,11 @@ function measuredNote(r) {
     ).length;
   return measured < names.length ? measured + ' of ' + names.length + ' lines measured' : '';
 }
+// Every 10 seconds and on each line choice: a focused tile or device keeps focus.
 function renderLive(r) {
+  keepFocus('live-section', () => drawLive(r));
+}
+function drawLive(r) {
   const names = lineNames(r);
   if (state.liveLine && !names.includes(state.liveLine)) state.liveLine = '';
   const line = state.liveLine || '';
@@ -3408,6 +3427,7 @@ function liveCoverage(line, link, listed) {
     );
   const button = element('button', 'Who used ' + line + ' in the last 15 minutes');
   button.type = 'button';
+  button.dataset.focusKey = 'recorded:' + line;
   button.addEventListener('click', () => loadLiveRecorded(line));
   box.append(button);
   box.hidden = false;
@@ -3467,6 +3487,7 @@ function renderLiveRest(r, line) {
       who = element('td');
     if (d.device_id) {
       const button = element('button', d.hostname || d.ip, 'entity');
+      button.dataset.focusKey = 'device:' + d.device_id;
       button.addEventListener('click', () => openDevice(d.device_id));
       who.append(button);
     } else who.append(element('span', d.hostname || d.ip));
@@ -3598,7 +3619,7 @@ async function loadWebsites() {
     const r = await api('/api/websites?' + q);
     if (!current() || !state.auth) return;
     vlanOptions(r.devices.flatMap(d => d.vlans || []));
-    renderWebsites(r);
+    keepFocus('sites-section', () => renderWebsites(r));
   } catch (e) {
     if (!current()) return;
     state.sitesReport = null;
@@ -3671,6 +3692,7 @@ function renderWebsites(r) {
     const tr = element('tr'),
       name = element('td'),
       link = element('button', x.site, 'entity');
+    link.dataset.focusKey = 'site:' + x.site;
     link.addEventListener('click', () => selectSite(x.site));
     name.append(link);
     tr.append(
@@ -3703,6 +3725,7 @@ function renderWebsites(r) {
     const tr = element('tr'),
       who = element('td'),
       button = element('button', d.hostname || d.ip || d.mac || 'Device', 'entity');
+    button.dataset.focusKey = 'device:' + d.device_id;
     button.addEventListener('click', () => openDevice(d.device_id));
     who.append(
       button,
@@ -3752,7 +3775,7 @@ async function loadPeople() {
     const r = await api('/api/people?' + q);
     if (!current() || !state.auth) return;
     vlanOptions(r.devices.flatMap(d => d.vlans || []));
-    renderPeople(r);
+    keepFocus('people-section', () => renderPeople(r));
   } catch (e) {
     if (!current()) return;
     state.peopleReport = null;
@@ -3831,6 +3854,7 @@ function renderPeople(r) {
     const tr = element('tr'),
       name = element('td'),
       link = element('button', x.person, 'entity');
+    link.dataset.focusKey = 'person:' + x.person;
     link.addEventListener('click', () => selectPerson(x.person));
     name.append(link);
     const devices = element('td');
@@ -3869,6 +3893,7 @@ function renderPeople(r) {
     const tr = element('tr'),
       who = element('td'),
       button = element('button', d.hostname || d.ip || d.mac || 'Device', 'entity');
+    button.dataset.focusKey = 'device:' + d.device_id;
     button.addEventListener('click', () => openDevice(d.device_id));
     who.append(
       button,
@@ -3913,7 +3938,7 @@ async function loadApplications() {
     const r = await api('/api/applications?' + q);
     if (!current() || !state.auth) return;
     vlanOptions(r.devices.flatMap(d => d.vlans || []));
-    renderApplications(r);
+    keepFocus('apps-section', () => renderApplications(r));
   } catch (e) {
     if (!current()) return;
     // The search and filters redraw the kept reply; after a failure there is none.
@@ -4043,6 +4068,7 @@ function renderApplications(r) {
     row.setAttribute('role', 'listitem');
     const name = element('button', appName(a), 'entity');
     name.title = a.app;
+    name.dataset.focusKey = 'chart:' + a.app + '|' + (a.category || '');
     name.addEventListener('click', () => openApplication(a));
     const track = element('div', undefined, 'apps-track'),
       fill = element('div', undefined, 'apps-fill');
@@ -4075,6 +4101,7 @@ function renderApplications(r) {
       name = element('td'),
       link = element('button', appName(a), 'entity');
     link.title = a.app || '';
+    link.dataset.focusKey = 'app:' + (a.app || '') + '|' + (a.category || '');
     link.addEventListener('click', () => openApplication(a));
     name.append(link);
     if (!a.app) name.append(element('span', 'No Application Control label', 'secondary'));
@@ -4138,6 +4165,7 @@ function renderApplications(r) {
     const tr = element('tr'),
       name = element('td'),
       link = element('button', categoryName(c.category), 'entity');
+    link.dataset.focusKey = 'category:' + (c.category || '');
     link.addEventListener('click', () => selectApplications(undefined, c.category || ''));
     name.append(link);
     tr.append(
@@ -4358,6 +4386,7 @@ function chart(root, rows, label) {
 function showDetails() {
   const panel = $('details');
   state.detailsReturn = document.activeElement;
+  state.detailsRoot = document.activeElement?.closest('section');
   if (panel.open) return;
   if (window.innerWidth >= 1100) {
     document.body.classList.add('docked');
@@ -5172,17 +5201,14 @@ function volumeChart(v, known) {
   vwrap.append(values);
   details.append(vwrap);
   wrap.append(details);
-  // The chooser is filled once it is in the page.
-  queueMicrotask(() =>
-    lineButtons(
-      'wan-volume-lines',
-      known.map(x => x.interface),
-      line,
-      name => {
-        state.volumeLine = name;
-        renderVolume(state.volume);
-      }
-    )
+  lineButtons(
+    chooser,
+    known.map(x => x.interface),
+    line,
+    name => {
+      state.volumeLine = name;
+      keepFocus('wan-volume', () => renderVolume(state.volume));
+    }
   );
   return wrap;
 }
@@ -5194,7 +5220,7 @@ function setupLineUsage(names) {
     if (!names.includes(state.usageLine)) state.usageLine = names[0];
     lineButtons('wan-usage-lines', names, state.usageLine, name => {
       state.usageLine = name;
-      setupLineUsage(names);
+      keepFocus('wan-usage-lines', () => setupLineUsage(names));
     });
   }
   loadLineUsage();
@@ -5736,8 +5762,12 @@ $('next').addEventListener('click', () => {
 function detailsClosed() {
   document.body.classList.remove('docked');
   for (const row of document.querySelectorAll('tr.sel')) row.classList.remove('sel');
-  if (state.detailsReturn?.isConnected) state.detailsReturn.focus();
-  state.detailsReturn = null;
+  // A list redrawn while the details were open, such as Live usage, has a new button with the key.
+  const back = state.detailsReturn,
+    key = back?.dataset?.focusKey;
+  if (back?.isConnected) back.focus();
+  else if (key !== undefined && state.detailsRoot) keyedElement(state.detailsRoot, key)?.focus();
+  state.detailsReturn = state.detailsRoot = null;
 }
 function closeDetails() {
   invalidate('deviceSequence');

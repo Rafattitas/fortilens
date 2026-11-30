@@ -71,6 +71,8 @@ class Element{
  addEventListener(type,f){(this.listeners[type]||=[]).push(f)}
  click(){for(const f of this.listeners.click||[])f({target:this})}
  focus(options){document.focused=this;this.focusOptions=options}
+ show(){this.open=true}
+ showModal(){this.open=true}
  close(){this.open=false}
  descendants(){return this.children.flatMap(c=>[c,...c.descendants()])}
  querySelectorAll(selector){
@@ -144,6 +146,94 @@ process.stdin.on('end',()=>{
 });
 """
 
+FOCUS_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
+process.stdin.on('end',async()=>{
+ const config=JSON.parse(input),requests=[];
+ const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}};
+ const c={URLSearchParams,window:{innerWidth:1200},
+  state:{auth:'synthetic',view:config.view,period:'today',inventory:[],livePaused:false,liveLine:''},
+  params(){return new URLSearchParams({period:'today',search:'',vlan:''})},
+  api(path){const d=deferred();requests.push({path,...d});return d.promise},
+  message(){},errorText(){return 'Synthetic failure'},openDevice(){},loadLiveRecorded(){}};
+ vm.createContext(c);vm.runInContext(config.dom+'\n'+config.source,c);
+ const $=c.$,doc=c.document,settle=()=>new Promise(r=>setTimeout(r,5));
+ // The page's static containers sit inside their section, as in reporting.html.
+ const section=(id,children)=>{const s=doc.createElement('section');s.id=id;doc.body.append(s);
+  for(const child of children){const e=doc.createElement('div');e.id=child;s.append(e)}return s};
+ const keyed=(root,key)=>$(root).querySelectorAll('[data-focus-key]').find(e=>e.dataset.focusKey===key);
+ const focused=()=>doc.activeElement;
+ try{
+  if(config.scenario==='live'){
+   section('live-section',['live-lines','live-stats','live-compat','live-status','live-grid','live-devices-title',
+    'live-coverage','live-recorded','live-devices','live-devices-empty','live-line-head','live-apps-title',
+    'live-apps','live-apps-empty','live-vlans-title','live-vlans','live-links','live-pause']);
+   const vlan={status:'MAPPED',vlan_id:10,interface:'staff',key:'vlan:10:staff'};
+   const device=(id,down)=>({device_id:id,hostname:id,ip:'192.0.2.'+id.length,vlan,top_apps:[],sessions:3,
+    download_bps:down,upload_bps:1000,lines:{'uplink-a':{download_bps:down,upload_bps:1000,sessions:3}}});
+   const live=devices=>({observed_at:1,totals:{download_bps:9e6,upload_bps:2e6,devices:devices.length,sessions:9},
+    totals_source:'INTERFACE_COUNTERS',listed:{download_bps:8e6,upload_bps:1e6},
+    links:[{interface:'uplink-a',download_bps:9e6,upload_bps:2e6,speed:{down_mbps:100,up_mbps:20}},
+     {interface:'uplink-b',download_bps:0,upload_bps:0,speed:null}],
+    wan_interfaces:['uplink-a','uplink-b'],devices,applications:[],vlans:[]});
+   c.state.liveReport=live([device('dev-1',5e6),device('dev-2',3e6)]);c.renderLive(c.state.liveReport);
+   // A keyboard user on a device row keeps their place across the 10-second refresh.
+   const before=keyed('live-devices','device:dev-2');before.focus();
+   c.state.liveReport=live([device('dev-2',7e6),device('dev-1',1e6)]);c.renderLive(c.state.liveReport);
+   assert.notEqual(focused(),before);assert.equal(before.isConnected,false);
+   assert.equal(focused().dataset.focusKey,'device:dev-2');assert.equal(focused().focusOptions.preventScroll,true);
+   // Choosing a line redraws its tiles; the chosen tile keeps focus.
+   keyed('live-lines','line:uplink-b').focus();keyed('live-lines','line:uplink-b').click();
+   assert.equal(focused().dataset.focusKey,'line:uplink-b');assert.equal(focused().getAttribute('aria-pressed'),'true');
+   // A control the redraw keeps, such as Pause, is left alone; a device that left drops focus quietly.
+   $('live-pause').focus();c.renderLive(c.state.liveReport);assert.equal(focused(),$('live-pause'));
+   keyed('live-lines','line:').click();keyed('live-devices','device:dev-1').focus();
+   c.renderLive(live([device('dev-2',7e6)]));assert.equal(focused(),doc.body);
+  }else if(config.scenario==='people'){
+   section('people-section',['people-note','people-stats','people-title','people-clear','people-body',
+    'people-empty','people-count','people-devices-block','people-devices-title','people-devices','people-search','people-top']);
+   $('people-top').value='25';
+   const people=['person-a','person-b'].map((person,i)=>({person,devices:1,device_names:['pc-'+i],
+    download_bytes:100,upload_bytes:10,total_bytes:110,last_event_ns:0}));
+   const reply=devices=>({first_day:'2026-11-01',last_day:'2026-11-01',since_ns:1,start_utc:'2026-11-01T00:00:00Z',
+    people,devices,summary:{total_bytes:220,people:2,devices:2,top_person:'person-a',coverage:1}});
+   c.loadPeople();requests.at(-1).resolve(reply([]));await settle();
+   const chosen=keyed('people-body','person:person-b');chosen.focus();chosen.click();
+   assert.equal($('people-section').getAttribute('aria-busy'),'true');assert.equal(focused(),chosen);
+   requests.at(-1).resolve(reply([{device_id:'dev-9',hostname:'pc-1',ip:'',mac:'',vlans:[],download_bytes:1,
+    upload_bytes:1,total_bytes:2,last_event_ns:0}]));await settle();
+   assert.notEqual(focused(),chosen);assert.equal(focused().dataset.focusKey,'person:person-b');
+   assert(focused().parentNode.parentNode.classList.contains('sel'));
+   assert.equal($('people-section').getAttribute('aria-busy'),'false');
+  }else if(config.scenario==='volume'){
+   const day=(label,a,b)=>({label,lines:{'uplink-a':{download_bytes:a,upload_bytes:1,coverage_pct:100},
+    'uplink-b':{download_bytes:b,upload_bytes:1,coverage_pct:100}}});
+   c.state.volume={bucket:'day',start:'',end:'',lines:[
+    {interface:'uplink-a',download_bytes:3e9,upload_bytes:2,coverage_pct:100},
+    {interface:'uplink-b',download_bytes:2e9,upload_bytes:2,coverage_pct:100}],
+    buckets:[day('2026-11-01',1e9,1e9),day('2026-11-02',2e9,1e9)]};
+   c.renderVolume(c.state.volume);
+   // The chooser is filled with the chart, not later, so focus can be put back at once.
+   const choice=keyed('wan-volume','line:uplink-b');choice.focus();choice.click();
+   assert.equal(choice.isConnected,false);assert.equal(focused().dataset.focusKey,'line:uplink-b');
+   assert.equal(focused().getAttribute('aria-pressed'),'true');assert.equal(c.state.volumeLine,'uplink-b');
+  }else if(config.scenario==='details'){
+   section('live-section',['live-devices']);
+   const button=key=>{const b=doc.createElement('button');b.dataset.focusKey=key;$('live-devices').replaceChildren(b);return b};
+   const first=button('device:dev-2');first.focus();c.showDetails();
+   assert.equal($('details').open,true);
+   // Live usage redraws while the details are open; closing returns to the new button.
+   const redrawn=button('device:dev-2');$('details').focus();c.detailsClosed();
+   assert.equal(focused(),redrawn);
+   const kept=button('device:dev-3');kept.focus();c.showDetails();$('details').focus();c.detailsClosed();
+   assert.equal(focused(),kept);
+  }else throw Error('unknown scenario');
+  process.stdout.write('PASS');
+ }catch(error){process.stderr.write(error.stack);process.exitCode=1}
+});
+"""
+
 SIGNOUT_HARNESS = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm');
 let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
@@ -210,7 +300,7 @@ process.stdin.on('end',async()=>{
   attrs:{},options:[],setAttribute(k,v){this.attrs[k]=String(v)},append(o){this.options.push(o)},
   replaceChildren(){}});return nodes.get(id)};
  const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}};
- const context={URLSearchParams,$:node,
+ const context={URLSearchParams,$:node,document:{activeElement:null},
   state:{auth:'synthetic',busy:false,pending:false,report:null,view:config.view,period:'today'},
   params(){return new URLSearchParams({period:context.state.period,search:'',vlan:node('vlan').value})},
   message(text){shown=text||''},errorText(){return 'Synthetic failure'},
@@ -285,6 +375,7 @@ process.stdin.on('end',async()=>{
 VIEW_FUNCTIONS = (
     "latest",
     "invalidate",
+    "keepFocus",
     "loadReport",
     "loadSelection",
     "loadViewData",
@@ -392,6 +483,93 @@ class SignOutTests(unittest.TestCase):
             ),
             dom=DOM,
         )
+
+
+FOCUS_HELPERS = ("keepFocus", "keyedElement")
+LIVE_FUNCTIONS = (
+    "latest",
+    "invalidate",
+    "renderLive",
+    "drawLive",
+    "lineNames",
+    "measuredNote",
+    "lineTiles",
+    "meter",
+    "badge",
+    "stat",
+    "rate",
+    "renderLiveTotals",
+    "renderLiveRest",
+    "liveRows",
+    "liveCoverage",
+    "linePills",
+    "sdwanText",
+    "ruleTags",
+    "shareCell",
+    "percent",
+    "prettyLabel",
+    "profileText",
+    "detectionText",
+    "vlanName",
+    "liveBars",
+    "liveNotes",
+    "labelRow",
+)
+PEOPLE_FUNCTIONS = (
+    "latest",
+    "loadPeople",
+    "renderPeople",
+    "peopleSelection",
+    "selectPerson",
+    "clearPeople",
+    "markLoading",
+    "viewUnavailable",
+    "vlanOptions",
+    "configuredVlans",
+    "vlanName",
+    "seenText",
+    "percent",
+    "stat",
+    "labelRow",
+    "detectionText",
+)
+VOLUME_FUNCTIONS = (
+    "renderVolume",
+    "volumeChart",
+    "lineButtons",
+    "lineTotal",
+    "shareCell",
+    "percent",
+    "labelRow",
+)
+
+
+@unittest.skipUnless(NODE, "Report page view tests require development-only Node.js.")
+class FocusTests(unittest.TestCase):
+    """Redrawing a list gives keyboard focus back to the same item."""
+
+    def run_focus(self, scenario, names, view="live"):
+        run_harness(
+            self,
+            FOCUS_HARNESS,
+            FOCUS_HELPERS + names,
+            slices=(FORMATTERS, ("const NOT_MEASURED = ", "function rate(")),
+            dom=DOM,
+            scenario=scenario,
+            view=view,
+        )
+
+    def test_live_refresh_and_line_choice_keep_focus(self):
+        self.run_focus("live", LIVE_FUNCTIONS)
+
+    def test_choosing_a_person_keeps_focus_on_that_person(self):
+        self.run_focus("people", PEOPLE_FUNCTIONS, view="people")
+
+    def test_choosing_a_line_in_usage_per_line_keeps_focus(self):
+        self.run_focus("volume", VOLUME_FUNCTIONS, view="wan")
+
+    def test_closing_details_returns_to_the_redrawn_button(self):
+        self.run_focus("details", ("showDetails", "detailsClosed"))
 
 
 if __name__ == "__main__":

@@ -148,6 +148,11 @@
   chosen person, website or category. Live usage kept asking every 10 seconds
   without a sign-in, those pages kept their names and usage, and a request
   still on its way could end the next sign-in.
+- Keyboard focus stays on the same row, tile or button when Live usage
+  refreshes and when a person, website, category or line is chosen. Focus
+  dropped to the top of the page every 10 seconds, so keyboard and
+  screen-reader users lost their place. Closing device details returns to the
+  row even when Live usage redrew it meanwhile.
 
 ### Internal
 
