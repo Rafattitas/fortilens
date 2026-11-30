@@ -97,6 +97,13 @@
   Python before 3.13 (Ubuntu 24.04 has 3.12) the check verified only a
   self-signed certificate, so the installation was never recorded as finished
   and an upgrade and its restore both failed.
+- `install.sh --install-dependencies` installs Ubuntu's Docker packages only
+  when Docker or Docker Compose is missing, and never lets apt remove a
+  package. On a server with Docker's own `docker-ce`, apt could remove it to
+  install `docker.io`, stopping every container. Without `python3-venv` the
+  installer now stops
+  first and names the package, instead of failing later with "Required host
+  operation failed: python3".
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

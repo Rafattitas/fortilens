@@ -29,12 +29,14 @@ host compatibility, Docker access, Compose and the management port; it creates
 the `fortilens` system user, a private state directory, a locked Python venv and
 two system services. It does **not** initialize or start a monitoring stack.
 
-Missing OS packages are reported. To explicitly authorize Ubuntu prerequisite
-installation, use `sudo ./install.sh --install-dependencies`. This option runs
-apt update and installs `python3-venv ca-certificates tzdata docker.io
-docker-compose-v2`; it is not an OS upgrade. Review Docker package compatibility
-first if the server already uses Docker's own packages. The normal command never
-installs system packages silently.
+Missing OS packages are reported, including `python3-venv`. To explicitly
+authorize Ubuntu prerequisite installation, use
+`sudo ./install.sh --install-dependencies`. This option runs apt update and
+installs `python3-venv ca-certificates tzdata`, plus `docker.io` when Docker is
+missing and `docker-compose-v2` when Docker Compose is missing; it is not an OS
+upgrade. It never removes a package: an existing Docker, including Docker's own
+`docker-ce` packages, is left in place, and apt stops instead if a package would
+have to be removed. The normal command never installs system packages silently.
 
 Repeat the same installer command to resume an interrupted installation or
 verify an installed one. It preserves the admin, bootstrap, service credentials,

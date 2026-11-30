@@ -501,6 +501,13 @@
   "events": [
    [
     "run",
+    "docker",
+    "compose",
+    "version",
+    "unchecked"
+   ],
+   [
+    "run",
     "apt-get",
     "update"
    ],
@@ -509,11 +516,10 @@
     "apt-get",
     "install",
     "-y",
+    "--no-remove",
     "python3-venv",
     "ca-certificates",
-    "tzdata",
-    "docker.io",
-    "docker-compose-v2"
+    "tzdata"
    ],
    [
     "run",

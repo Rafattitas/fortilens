@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import http.client
+import importlib.util
 import ipaddress
 import json
 import os
@@ -321,8 +322,17 @@ def _arguments():
     return parser.parse_args()
 
 
+def venv_available():
+    """True when this Python can create a virtual environment with pip.
+
+    Ubuntu ships ensurepip, which venv needs, in the python3-venv package.
+    """
+    importlib.invalidate_caches()
+    return importlib.util.find_spec("ensurepip") is not None
+
+
 def _check_host(args):
-    """Ubuntu on x86-64, Python 3.11+, optional apt prerequisites, Docker present."""
+    """Ubuntu on x86-64, Python 3.11+ with venv, optional apt prerequisites, Docker present."""
     osrelease = Path("/etc/os-release").read_text()
     if not re.search(r"^ID=ubuntu$", osrelease, re.M) or platform.machine() not in (
         "x86_64",
@@ -336,17 +346,17 @@ def _check_host(args):
             "Web management requires Python 3.11+ (Ubuntu 24.04+). The portable CLI remains Python 3.10 compatible."
         )
     if args.install_dependencies:
+        # Docker only when it is missing: Ubuntu's docker.io conflicts with
+        # Docker's own docker-ce, and apt must never remove that under running
+        # containers. --no-remove makes apt stop instead of removing anything.
+        packages = ["python3-venv", "ca-certificates", "tzdata"]
+        docker = shutil.which("docker")
+        if not docker:
+            packages.append("docker.io")
+        if not docker or run("docker", "compose", "version", check=False).returncode:
+            packages.append("docker-compose-v2")
         run("apt-get", "update")
-        run(
-            "apt-get",
-            "install",
-            "-y",
-            "python3-venv",
-            "ca-certificates",
-            "tzdata",
-            "docker.io",
-            "docker-compose-v2",
-        )
+        run("apt-get", "install", "-y", "--no-remove", *packages)
     for command in ("docker", "systemctl", "useradd"):
         if not shutil.which(command):
             raise SystemExit(
@@ -354,6 +364,11 @@ def _check_host(args):
                 + command
                 + ". Install the documented prerequisites or explicitly choose --install-dependencies."
             )
+    if not venv_available():
+        raise SystemExit(
+            "Python cannot create the management environment: install the python3-venv package,"
+            " or rerun with --install-dependencies."
+        )
     run("docker", "version", "--format", "{{.Server.Version}}")
     run("docker", "compose", "version")
 
