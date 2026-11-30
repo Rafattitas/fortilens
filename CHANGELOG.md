@@ -117,6 +117,10 @@
   skipped, as the Python 3.12 job already did. Management test modules skip
   when they cannot be imported, so a management change that fails only on
   Python 3.11 passed both with every management test skipped.
+- Tests check that the management helper refuses another local user, a wrong
+  key and a wrong path, and that the console proxy of an applied configuration
+  refuses traversal and unlisted paths with their exact errors. The earlier
+  console test used an unapplied configuration, which is refused anyway.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

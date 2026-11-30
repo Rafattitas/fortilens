@@ -1527,13 +1527,53 @@ class ManagementTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.ops.dispatch("shell", {"command": "whoami"})
         for path in ("/grafana/../api/admin", "https://example.com/", "/grafana/%2e%2e/admin"):
-            with self.assertRaises(Problem):
+            with self.assertRaises(Problem) as caught:
                 self.ops.dispatch("console", {"path": path})
+            self.assertEqual(caught.exception.code, "console_path_rejected")
         folder, _ = self.c.plan(plan["plan_id"])
         (folder / "candidate/site.json").write_text("{}")
         with self.assertRaises(Problem):
             self.c.install_files(plan["plan_id"])
         self.assertFalse((self.c.root / "site.json").exists())
+
+    def test_an_integrated_console_proxies_only_listed_safe_paths(self):
+        # Applied, so the portal is integrated: only the path checks stop these.
+        self.assertEqual(self.apply(self.save())["status"], "complete")
+
+        def dispatch(path, method="GET"):
+            request = {"path": path, "method": method, "body": "", "content_type": "text/plain"}
+            with self.assertRaises(Problem) as caught:
+                self.ops.dispatch("console", request)
+            return caught.exception.code, caught.exception.status
+
+        connection = Mock()
+        connection.request.side_effect = ConnectionRefusedError("synthetic")
+        with patch(
+            "management.runtime.http.client.HTTPConnection", return_value=connection
+        ) as opened:
+            # Control: a listed read reaches the gateway.
+            self.assertEqual(dispatch("/api/report?period=today"), ("console_unavailable", 503))
+            opened.reset_mock()
+            for path in (
+                "/grafana/../api/admin",
+                "/grafana/%2e%2e/api/admin",
+                "/grafana/api\\..\\admin",
+                "/grafana/api/\x01",
+                "https://example.com/",
+                "//example.com/api/report",
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(dispatch(path), ("console_path_rejected", 400))
+            for path, method in (
+                ("/api/admin", "GET"),
+                ("/grafanax/api/health", "GET"),
+                ("/api/session/logout", "POST"),
+                ("/api/report", "POST"),
+                ("/grafana/api/admin/users", "POST"),
+            ):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(dispatch(path, method), ("console_operation_rejected", 403))
+            opened.assert_not_called()
 
     def test_gateway_timeout_names_its_likely_cause(self):
         self.assertEqual(self.apply(self.save())["status"], "complete")

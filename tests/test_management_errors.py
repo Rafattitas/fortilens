@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import sqlite3
 import struct
 import sys
@@ -256,6 +257,49 @@ class ManagementErrorTests(unittest.TestCase):
         operations.dispatch.assert_not_called()
         handler.send_response.assert_called_once_with(403)
         self.assertEqual(json.loads(handler.wfile.getvalue())["error"], "helper_auth_required")
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Peer credentials are Linux-only")
+    def test_helper_accepts_only_the_web_user_and_root_as_peers(self):
+        # The web UID is 42 in this fixture; 1000 is any other local account.
+        for uid, status in ((1000, 403), (42, 200), (0, 200)):
+            with self.subTest(uid=uid):
+                operations = Mock()
+                operations.dispatch.return_value = {}
+                handler = self.helper_handler(operations)
+                handler.connection.getsockopt.return_value = struct.pack("3i", 1, uid, uid)
+                handler.do_POST()
+                handler.connection.getsockopt.assert_called_once_with(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, 12
+                )
+                handler.send_response.assert_called_once_with(status)
+                if status == 403:
+                    operations.dispatch.assert_not_called()
+                    self.assertEqual(json.loads(handler.wfile.getvalue())["error"], "peer_rejected")
+                else:
+                    operations.dispatch.assert_called_once_with("view", {})
+
+    def test_helper_rejects_a_wrong_key_or_path_before_dispatch(self):
+        def header(value):
+            return lambda handler: handler.headers.replace_header("Authorization", value)
+
+        for name, change in (
+            ("wrong key", header("Bearer another-synthetic-key")),
+            ("longer key", header("Bearer synthetic-key-and-more")),
+            ("no scheme", header("synthetic-key")),
+            ("no key", lambda handler: handler.headers.__delitem__("Authorization")),
+            ("other path", lambda handler: setattr(handler, "path", "/operations")),
+            ("path with query", lambda handler: setattr(handler, "path", "/operation?view")),
+        ):
+            with self.subTest(name):
+                operations = Mock()
+                handler = self.helper_handler(operations)
+                change(handler)
+                handler.do_POST()
+                operations.dispatch.assert_not_called()
+                handler.send_response.assert_called_once_with(403)
+                self.assertEqual(
+                    json.loads(handler.wfile.getvalue())["error"], "helper_auth_required"
+                )
 
     def test_helper_caps_output_and_handles_disconnected_reader(self):
         operations = Mock()
