@@ -144,6 +144,63 @@ process.stdin.on('end',()=>{
 });
 """
 
+SIGNOUT_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
+process.stdin.on('end',async()=>{
+ const config=JSON.parse(input),intervals=new Map(),fetches=[];let next=1;
+ const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}};
+ const c={AbortController,Promise,URLSearchParams,clearTimeout,
+  // Request deadlines must not keep the test process waiting.
+  setTimeout(fn,ms){const t=setTimeout(fn,ms);t.unref();return t},
+  setInterval(fn){const id=next++;intervals.set(id,fn);return id},clearInterval(id){intervals.delete(id)},
+  fetch(path){const d=deferred();fetches.push({path,...d});return d.promise},
+  state:{auth:'synthetic-basic',portal:true,view:'live',livePaused:false},
+  clearReportCache(){},renderLive(){c.state.drawn=true}};
+ vm.createContext(c);vm.runInContext(config.dom+'\n'+config.source,c);
+ const settle=()=>new Promise(r=>setTimeout(r,5));
+ const reply=(f,status,payload={})=>f.resolve({status,ok:status<400,json:async()=>payload});
+ const failure=promise=>promise.then(()=>null,error=>error);
+ try{
+  const $=c.$,name='synthetic-person-a';
+  // What the signed-in viewer had open.
+  Object.assign(c.state,{peopleReport:{people:[]},sitesReport:{sites:[]},appsReport:{applications:[]},
+   people:{person:name},sites:{site:'site.example'},apps:{category:'GenAI'},
+   liveLine:'uplink-a',volume:{lines:[]},volumeLine:'uplink-a',usageLine:'uplink-a'});
+  for(const id of ['people-body','people-devices','sites-body','sites-devices','apps-body','apps-chart',
+   'live-devices','live-lines','live-stats','wan-volume','wan-usage','details-content'])
+   $(id).append(c.document.createElement('tr'),name);
+  for(const id of ['people-title','people-devices-title','details-title'])$(id).textContent=name;
+  $('people-search').value=name;$('people-clear').hidden=false;
+  const stale=failure(c.api('/api/websites?period=today'));
+  c.startLive();
+  const live=fetches.find(f=>f.path==='/api/live');
+  assert(live);assert.equal(intervals.size,1);
+  c.signedOut();
+  assert.equal(intervals.size,0,'Live polling continued after sign-out');
+  assert(!c.document.documentElement.textContent.includes(name),'The old sign-in stays in the page');
+  for(const key of ['peopleReport','sitesReport','appsReport','people','sites','apps','liveLine',
+   'liveReport','volume','volumeLine','usageLine'])
+   assert.equal(c.state[key],undefined,key);
+  assert.equal($('people-search').value,'');assert.equal($('people-clear').hidden,true);
+  assert.equal($('people-title').textContent,'People');
+  // The viewer signs in again before the old requests answer.
+  c.state.auth='synthetic-basic-2';$('login').hidden=true;
+  reply(live,200,{totals:{},devices:[],applications:[],vlans:[],links:[],observed_at:1});
+  reply(fetches[0],401);
+  assert.equal((await stale).code,'authentication_required');await settle();
+  assert.equal(c.state.drawn,undefined,'A Live reply of the old sign-in was drawn');
+  assert.equal(c.state.auth,'synthetic-basic-2','A 401 of the old sign-in ended the new one');
+  assert.equal($('login').hidden,true);
+  // A request of the new sign-in that is refused still ends it.
+  const fresh=failure(c.api('/api/websites?period=today'));
+  reply(fetches.at(-1),401);await fresh;
+  assert.equal(c.state.auth,'');assert.equal($('login').hidden,false);
+  process.stdout.write('PASS');
+ }catch(error){process.stderr.write(error.stack);process.exitCode=1}
+});
+"""
+
 VIEW_HARNESS = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm');
 let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
@@ -306,6 +363,33 @@ class LiveRateTests(unittest.TestCase):
                 "renderLiveTotals",
             ),
             slices=(FORMATTERS, ("const NOT_MEASURED = ", "function rate(")),
+            dom=DOM,
+        )
+
+
+@unittest.skipUnless(NODE, "Report page view tests require development-only Node.js.")
+class SignOutTests(unittest.TestCase):
+    """Sign-out leaves nothing of the old sign-in running or on the page."""
+
+    def test_sign_out_stops_live_clears_every_view_and_ignores_old_401s(self):
+        run_harness(
+            self,
+            SIGNOUT_HARNESS,
+            (
+                "latest",
+                "invalidate",
+                "signedOut",
+                "stopLive",
+                "startLive",
+                "loadLive",
+                "clearApplications",
+                "clearWebsites",
+                "clearPeople",
+            ),
+            slices=(
+                ("// Transport boundary:", "// End transport boundary."),
+                ("let liveTimer = null;", "function startLive("),
+            ),
             dom=DOM,
         )
 

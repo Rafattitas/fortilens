@@ -2230,13 +2230,15 @@ function validPayload(path, data) {
   return true;
 }
 async function api(path) {
+  const signIn = state.signIn;
   const {response, data} = await requestJSON(path, {
     headers: state.portal ? {} : {Authorization: state.auth},
     credentials: 'same-origin',
     cache: 'no-store'
   });
   if (response.status === 401) {
-    signedOut();
+    // A request sent before the last sign-out must not end the sign-in that followed.
+    if (signIn === state.signIn) signedOut();
     throw safeError(
       'Your session has expired or sign-in was rejected. Please sign in again.',
       'authentication_required'
@@ -2360,12 +2362,59 @@ function invalidate(counter) {
 }
 function signedOut() {
   clearReportCache();
+  stopLive();
+  // Requests on their way belong to the old sign-in: their replies are dropped.
+  state.signIn = (state.signIn || 0) + 1;
+  for (const counter of [
+    'reportSequence',
+    'wanSequence',
+    'monitoringSequence',
+    'liveSequence',
+    'liveRecordedSequence',
+    'appsSequence',
+    'sitesSequence',
+    'peopleSequence',
+    'deviceSequence',
+    'incidentSequence',
+    'usageSequence',
+    'volumeSequence'
+  ])
+    invalidate(counter);
   state.auth = '';
   state.report = null;
   state.page = 0;
   state.pending = false;
-  invalidate('wanSequence');
-  invalidate('monitoringSequence');
+  // No name, usage or selection of the old sign-in stays in the page.
+  for (const key of [
+    'liveReport',
+    'liveLine',
+    'liveRecordedLine',
+    'appsReport',
+    'sitesReport',
+    'peopleReport',
+    'apps',
+    'sites',
+    'people',
+    'volume',
+    'volumeLine',
+    'usageLine'
+  ])
+    delete state[key];
+  for (const id of ['apps-search', 'sites-search', 'people-search']) $(id).value = '';
+  clearApplications();
+  clearWebsites();
+  clearPeople();
+  for (const [id, text] of [
+    ['people-title', 'People'],
+    ['people-devices-title', 'Devices'],
+    ['sites-title', 'Websites'],
+    ['sites-devices-title', 'Devices'],
+    ['details-title', ''],
+    ['details-identity', ''],
+    ['live-status', '']
+  ])
+    $(id).textContent = text;
+  for (const id of ['apps-clear', 'sites-clear', 'people-clear']) $(id).hidden = true;
   $('monitoring-clock-warning').hidden = true;
   $('monitoring-frame').removeAttribute('src');
   $('monitoring-frame').hidden = true;
@@ -2390,7 +2439,18 @@ function signedOut() {
     'quality-state',
     'quality-flags',
     'stats',
-    'details-content'
+    'details-content',
+    'live-lines',
+    'live-stats',
+    'live-devices',
+    'live-coverage',
+    'live-recorded',
+    'live-apps',
+    'live-vlans',
+    'live-links',
+    'wan-volume',
+    'wan-usage',
+    'wan-usage-lines'
   ])
     $(id).replaceChildren();
   $('details').close();
@@ -2911,7 +2971,7 @@ async function loadReport(reuse = false) {
     renderQuality(r);
     shareEvidence(r);
   } catch (e) {
-    // Dropped: a view with its own data took over the selection.
+    // Dropped: a view with its own data took over the selection, or the sign-in ended.
     if (!newest()) return;
     /* The viewer already chose another period: this failure is stale. Keep that choice; finally sends it. */ if (
       state.pending &&
@@ -5609,7 +5669,7 @@ $('apps-search').addEventListener('input', () => {
 });
 $('live-pause').addEventListener('click', toggleLivePause);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.view === 'live' && !state.livePaused) loadLive();
+  if (!document.hidden && state.auth && state.view === 'live' && !state.livePaused) loadLive();
 });
 for (const id of ['apps-top', 'apps-risk'])
   $(id).addEventListener('change', () => {

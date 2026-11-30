@@ -143,6 +143,11 @@
   no rate, for example after a counter reset. Its tile read "0 bps" while the
   link list said "Measuring". The all-lines figures, which add only the
   measured lines, now say so, for example "1 of 2 lines measured".
+- Signing out of the reports stops Live usage and clears Applications,
+  Websites, People, Live usage and the line usage on Internet links, with the
+  chosen person, website or category. Live usage kept asking every 10 seconds
+  without a sign-in, those pages kept their names and usage, and a request
+  still on its way could end the next sign-in.
 
 ### Internal
 
