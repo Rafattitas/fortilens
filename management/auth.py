@@ -132,12 +132,25 @@ class Auth:
             report_failure("bootstrap_token_cleanup", exc)
 
     def login(self, username, password, address):
+        # The attempt counts before the slow check, so parallel guesses cannot
+        # pass the limit together. A successful one is given back below: only
+        # rejected attempts use up the address's budget.
         self.limit(address)
-        with self.lock, self.db:
+        with self.lock:
             row = self.db.execute("SELECT username,password,role FROM admin").fetchone()
-            known = bool(row) and username == row[0]
-            matched = verify(password, row[1] if known else ABSENT_PASSWORD)
-            if not known or not matched or row[2] != "admin":
+        known = bool(row) and username == row[0]
+        # scrypt runs outside the lock that every signed-in request takes.
+        matched = verify(password, row[1] if known else ABSENT_PASSWORD)
+        with self.lock, self.db:
+            # A password changed meanwhile revoked every session; do not add one.
+            current = self.db.execute("SELECT password FROM admin").fetchone()
+            if (
+                not known
+                or not matched
+                or row[2] != "admin"
+                or not current
+                or not hmac.compare_digest(current[0], row[1])
+            ):
                 self.audit("login", "rejected")
                 raise Problem("login_rejected", "Username or password was rejected.", 401)
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -145,6 +158,10 @@ class Auth:
             self.db.execute(
                 "INSERT INTO session VALUES(?,?,?)", (digest(token), csrf, time.time() + self.ttl)
             )
+            self.db.execute(
+                "UPDATE attempts SET count=count-1 WHERE address=? AND count>0", (address,)
+            )
+            self.db.execute("DELETE FROM attempts WHERE address=? AND count<=0", (address,))
             self.audit("login")
             return token, csrf
 

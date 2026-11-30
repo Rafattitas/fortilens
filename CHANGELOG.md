@@ -48,6 +48,10 @@
   was entered for, also by Test Connection, interface discovery, Check the
   draft and test messages. After a rollback a draft could name another server
   than the restored secret's, and these sent the secret there.
+- Sign-in counts only rejected attempts toward its limit of 10 a minute per
+  address. Successful ones counted too, so behind a local proxy, where every
+  browser has the same address, signing in often could lock everyone out for a
+  minute. Checking a password no longer holds up every signed-in request.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

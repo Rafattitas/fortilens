@@ -11,6 +11,7 @@ import io
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -1734,6 +1735,44 @@ class ManagementTests(unittest.TestCase):
         with self.assertRaises(Problem) as error:
             auth.login("operator", PASSWORD, "synthetic-address")
         self.assertEqual(error.exception.status, 429)
+
+    def test_only_rejected_sign_ins_count_against_the_limit(self):
+        self.administrator()
+        auth = self.app.state.auth
+        # Behind a local proxy every browser shares one address.
+        for _ in range(12):
+            auth.login("operator", PASSWORD, "synthetic-shared-address")
+        for _ in range(9):
+            with self.assertRaises(Problem):
+                auth.login("operator", "incorrect-password", "synthetic-shared-address")
+        auth.login("operator", PASSWORD, "synthetic-shared-address")
+        with self.assertRaises(Problem):
+            auth.login("operator", "incorrect-password", "synthetic-shared-address")
+        with self.assertRaises(Problem) as limited:
+            auth.login("operator", PASSWORD, "synthetic-shared-address")
+        self.assertEqual(limited.exception.status, 429)
+
+    def test_a_password_check_does_not_hold_up_signed_in_requests(self):
+        import management.auth as module
+
+        self.administrator()
+        auth = self.app.state.auth
+        token = auth.login("operator", PASSWORD, "synthetic-address")[0]
+        real, answered = module.verify, []
+
+        def slow(password, stored):
+            # A signed-in request arrives while the password is being checked.
+            request = threading.Thread(target=auth.session, args=(token,))
+            request.start()
+            request.join(2)
+            answered.append(not request.is_alive())
+            return real(password, stored)
+
+        with patch.object(module, "verify", side_effect=slow):
+            auth.login("operator", PASSWORD, "synthetic-address")
+            with self.assertRaises(Problem):
+                auth.login("operator", "incorrect-password", "synthetic-address")
+        self.assertEqual(answered, [True, True])
 
     def test_stale_apply_secret_change_and_interrupted_job_recovery(self):
         view = self.save()
