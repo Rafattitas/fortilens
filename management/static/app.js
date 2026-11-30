@@ -319,14 +319,19 @@ function requestError(code, write) {
   );
 }
 function responseError(data, fallback) {
-  return typeof data?.error === 'string' &&
+  const error =
+    typeof data?.error === 'string' &&
     /^[a-z][a-z0-9_]{0,79}$/.test(data.error) &&
     typeof data.message === 'string' &&
     data.message.length > 0 &&
     data.message.length <= 600 &&
     !/[\x00-\x1f\x7f]/.test(data.message)
-    ? safeError(data.message, data.error)
-    : safeError(fallback);
+      ? safeError(data.message, data.error)
+      : safeError(fallback);
+  // A rejected save lists the names of its fields, never their values.
+  const fields = Array.isArray(data?.fields) ? data.fields : [];
+  error.fields = fields.filter(f => typeof f === 'string' && f.length <= 200).slice(0, 30);
+  return error;
 }
 async function requestJSON(path, options = {}, timeoutMs = 60000) {
   const controller = new AbortController(),
@@ -767,7 +772,11 @@ async function saveDraft({quiet = false} = {}) {
     const value = $(id).value.trim();
     if (value) body[key] = value;
   }
-  state.view = await api('/api/settings', body);
+  try {
+    state.view = await api('/api/settings', body);
+  } catch (error) {
+    throw sectionsError(error);
+  }
   $('telegram-token').value = '';
   $('smtp-password').value = '';
   state.plan = null;
@@ -781,6 +790,62 @@ async function saveDraft({quiet = false} = {}) {
         : 'Configuration draft saved. Review and apply when ready.'
     );
   return state.view;
+}
+// The form is novalidate: only the open section is shown, and the browser
+// cannot point at a field in a hidden one, so Save draft did nothing. Check
+// every field here and open the section of the first one to correct.
+function checkDraftFields() {
+  renderDraftInputs();
+  const field = [...$('configuration-form').elements].find(
+    x => x.willValidate && !x.checkValidity()
+  );
+  if (!field) return;
+  const section = field.closest('[data-form-section]')?.dataset.formSection;
+  if (section && section !== state.section) selectSection(section);
+  field.reportValidity();
+  throw safeError(
+    'Review ' +
+      (field.labels?.[0]?.textContent.trim() || 'the highlighted field') +
+      (section ? ' in ' + (SECTION_NAMES[section] || section) : '') +
+      '. ' +
+      field.validationMessage,
+    'invalid_fields'
+  );
+}
+// The Settings section of a field a rejected save names, such as
+// "settings.retention.loki_days", or null.
+function fieldSection(field) {
+  const named = {
+    api_token: 'connection',
+    replace_token: 'connection',
+    custom_ca: 'connection',
+    replace_ca: 'connection',
+    acknowledge_insecure_tls: 'connection',
+    wan_interfaces: 'interfaces',
+    wan_speeds: 'interfaces',
+    optional_exporter_exclusions: 'monitoring',
+    notifications: 'alerts',
+    telegram_bot_token: 'alerts',
+    smtp_password: 'alerts'
+  };
+  const inputs = [...document.querySelectorAll('[data-setting]')],
+    parts = field.replace(/^settings\./, '').split('.');
+  for (; parts.length; parts.pop()) {
+    const name = parts.join('.'),
+      input = inputs.find(x => x.dataset.setting === name),
+      section = input?.closest('[data-form-section]')?.dataset.formSection || named[name];
+    if (section) return section;
+  }
+  return null;
+}
+// A rejected save also names the sections that hold its fields.
+function sectionsError(error) {
+  const found = [...new Set((error.fields || []).map(fieldSection).filter(Boolean))];
+  if (error.code !== 'invalid_fields' || !found.length) return error;
+  return safeError(
+    errorText(error) + ' Check ' + found.map(s => SECTION_NAMES[s] || s).join(', ') + '.',
+    error.code
+  );
 }
 function selectSection(section) {
   state.section = section;
@@ -1844,7 +1909,10 @@ $('signout').addEventListener('click', () =>
 );
 $('configuration-form').addEventListener('submit', e => {
   e.preventDefault();
-  action($('save'), saveDraft);
+  action($('save'), async () => {
+    checkDraftFields();
+    await saveDraft();
+  });
 });
 $('settings-section-picker').addEventListener('change', () =>
   selectSection($('settings-section-picker').value)

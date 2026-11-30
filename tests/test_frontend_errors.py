@@ -333,22 +333,35 @@ class ReportRequestOrderTests(unittest.TestCase):
         self.run_scenario("live_pause")
 
 
-# Settings after an Apply or rollback whose outcome is unknown. Elements and
-# requests are stubs.
+# Settings after an Apply or rollback whose outcome is unknown, and a Save draft
+# whose field to correct is in another section. Elements and requests are stubs.
 RECOVERY_HARNESS = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm');
 let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
 process.stdin.on('end',async()=>{
  const config=JSON.parse(input);
  const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{id,hidden:true,textContent:'',replaceChildren(){this.textContent=''}});return nodes.get(id)};
- const restored=[];let failure=null,system=true,latest=null;
+ const restored=[],selected=[],reported=[];let failure=null,system=true,latest=null,rendered=0;
+ const field=(id,section,message,label)=>({id,willValidate:true,validationMessage:message,labels:[{textContent:' '+label+' '}],
+  checkValidity(){return !this.validationMessage},reportValidity(){reported.push(id);return !this.validationMessage},
+  closest(selector){return selector==='[data-form-section]'?{dataset:{formSection:section}}:null}});
+ const fields=[field('site-name','general','','Company / Site Name'),{id:'save',willValidate:false},
+  field('fortigate-host','connection','Fill in this field.','FortiGate IP Address / Hostname'),
+  field('syslog-port','monitoring','Use a port up to 65535.','Syslog Port')];
+ const inputs=[['api_port','connection'],['retention.loki_days','storage'],['monitoring.wan','monitoring']]
+  .map(([setting,section])=>({dataset:{setting},closest:()=>({dataset:{formSection:section}})}));
  const context={
-  $:node,
-  state:{job:null,jobPending:false,jobUnknown:false,system:null},
+  $:id=>id==='configuration-form'?{elements:fields}:node(id),
+  document:{querySelectorAll:()=>inputs},
+  SECTION_NAMES:{general:'General',connection:'FortiGate Connection',monitoring:'Monitoring & Syslog',
+   storage:'Storage & Retention',alerts:'Alerts & Reports'},
+  state:{job:null,jobPending:false,jobUnknown:false,system:null,section:'general'},
   api:async()=>{throw failure},
   loadSystem:async()=>{if(system)context.state.system={latest_job:latest};return system},
   restoreLatestJob(job){restored.push(job.job_id);context.state.job=job},
-  watchJob:async()=>{},updateDeploymentControls(){}
+  watchJob:async()=>{},updateDeploymentControls(){},
+  renderDraftInputs(){rendered++},
+  selectSection(section){selected.push(section);context.state.section=section}
  };
  vm.createContext(context);vm.runInContext(config.source,context);
  const caught=async run=>{try{await run();return null}catch(error){return error}};
@@ -374,6 +387,27 @@ process.stdin.on('end',async()=>{
    error=await begin();
    assert.equal(error.code,'deployment_busy');assert.equal(restored.length,1);
    assert.equal(context.state.jobUnknown,true);assert.equal(node('deployment').hidden,false);
+  }else if(config.scenario==='hidden_field'){
+   const error=await caught(()=>context.checkDraftFields());
+   assert.equal(error.code,'invalid_fields');assert.equal(rendered,1);
+   assert.deepEqual(selected,['connection']);assert.deepEqual(reported,['fortigate-host']);
+   assert.equal(context.errorText(error),
+    'Review FortiGate IP Address / Hostname in FortiGate Connection. Fill in this field.');
+   fields[2].validationMessage='';fields[3].validationMessage='';
+   assert.equal(await caught(()=>context.checkDraftFields()),null);
+   assert.deepEqual(selected,['connection']);assert.deepEqual(reported,['fortigate-host']);
+  }else if(config.scenario==='rejected_fields'){
+   const message='Review the submitted fields and supported values.';
+   const rejected=context.responseError({error:'invalid_fields',message,fields:['settings.api_port',
+    'settings.retention.loki_days','settings.notifications','api_token','settings',7]},'fallback');
+   assert.deepEqual([...rejected.fields],['settings.api_port','settings.retention.loki_days',
+    'settings.notifications','api_token','settings']);
+   assert.equal(context.errorText(context.sectionsError(rejected)),
+    message+' Check FortiGate Connection, Storage & Retention, Alerts & Reports.');
+   const unnamed=context.responseError({error:'invalid_fields',message,fields:['settings']},'fallback');
+   assert.equal(context.sectionsError(unnamed),unnamed);
+   const other=context.responseError({error:'helper_unavailable',message:'Unavailable.'},'fallback');
+   assert.deepEqual([...other.fields],[]);assert.equal(context.sectionsError(other),other);
   }else throw Error('unknown scenario');
   process.stdout.write('PASS');
  }catch(error){process.stderr.write(error.stack);process.exitCode=1}
@@ -383,14 +417,18 @@ process.stdin.on('end',async()=>{
 
 @unittest.skipUnless(NODE, "Settings recovery tests require development-only Node.js.")
 class SettingsRecoveryTests(unittest.TestCase):
-    """Settings stay usable after an unknown outcome."""
+    """Settings stay usable after an unknown outcome and point at what to correct."""
 
     FUNCTIONS = (
         "safeError",
         "errorText",
+        "responseError",
         "jobActive",
         "showDeploymentUnknown",
         "beginDeployment",
+        "checkDraftFields",
+        "fieldSection",
+        "sectionsError",
     )
 
     def run_scenario(self, scenario):
@@ -413,8 +451,20 @@ class SettingsRecoveryTests(unittest.TestCase):
     def test_a_busy_deployment_is_followed_not_only_reported(self):
         self.run_scenario("busy")
 
+    def test_save_opens_the_section_of_a_field_to_correct(self):
+        self.run_scenario("hidden_field")
+
+    def test_a_rejected_save_names_the_sections_of_its_fields(self):
+        self.run_scenario("rejected_fields")
+
 
 class SettingsFormTests(unittest.TestCase):
+    def test_save_draft_checks_every_section_itself(self):
+        page = (ROOT / "management/static/index.html").read_text(encoding="utf-8")
+        self.assertIn('<form id="configuration-form" autocomplete="off" novalidate>', page)
+        script = compact((ROOT / "management/static/app.js").read_text(encoding="utf-8"))
+        self.assertIn("action($('save'),async()=>{checkDraftFields();awaitsaveDraft();});", script)
+
     def test_a_failed_status_read_offers_a_refresh_that_unlocks_settings(self):
         script = compact((ROOT / "management/static/app.js").read_text(encoding="utf-8"))
         # A failed status read shows the panel with Refresh deployment status.

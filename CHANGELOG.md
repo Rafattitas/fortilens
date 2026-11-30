@@ -52,6 +52,10 @@
   unavailable** with **Refresh deployment status**. Before, Save, Test
   Connection, Discover and Apply stayed disabled until the page was reloaded.
   Applying while another Apply or rollback runs now follows that one.
+- **Save draft** with a field to correct in another section opens that section
+  and points at the field. It did nothing, for example on first setup with the
+  FortiGate address still empty. A save the server refuses names the sections
+  of the fields to review.
 - Sign-in counts only rejected attempts toward its limit of 10 a minute per
   address. Successful ones counted too, so behind a local proxy, where every
   browser has the same address, signing in often could lock everyone out for a
