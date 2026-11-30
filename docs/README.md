@@ -78,7 +78,7 @@ choosing or building an archive.
 | [Repair verification](development/REPAIR_VERIFICATION.md) | Boundaries kept by the repair work and how to verify them. |
 | [Release preparation](development/RELEASING.md) | Full/portable archive manifests, checksums, extracted-artifact validation and publication review. |
 | [Maintainability](development/MAINTAINABILITY.md) | Module boundaries and deliberately deferred structural work. |
-| [Repository governance](development/REPOSITORY_GOVERNANCE.md) | Suggested labels, branch protection, community channels and private reporting. |
+| [Repository governance](development/REPOSITORY_GOVERNANCE.md) | Suggested labels, branch protection, pinned container image versions, community channels and private reporting. |
 | [Roadmap](../ROADMAP.md) | Implemented baseline and planned milestones without release promises. |
 
 ## Interface design

@@ -126,6 +126,10 @@
   answer, and a restore whose console does not answer, finished by
   `--rollback-upgrade`. The real installer CI job now upgrades its installation
   to a changed source and rolls it back, checking the services after each.
+- Dependabot proposes new digests of the `python:3.12-slim` base image of the
+  three Dockerfiles. The repository governance guide records the version of
+  each image `compose.json` pins by digest, as far as the repository shows it,
+  and how to scan the images by hand; a test checks every digest is listed.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 
