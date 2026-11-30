@@ -1420,6 +1420,10 @@ class ManagementTests(unittest.TestCase):
         with self.assertRaises(Problem):
             c.save({"revision": saved["revision"], "settings": settings})
 
+    def rollback(self, plan_id):
+        request = {"revision": self.c.view()["revision"], "plan_id": plan_id, "confirm": True}
+        return self.wait_job(self.ops.dispatch("rollback", request))
+
     def apply(self, view):
         plan = self.ops.dispatch("prepare", {"revision": view["revision"]})
         with (
@@ -1572,6 +1576,23 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/settings").status_code, 200)
         self.assertEqual(self.client.get("/api/diagnostics").status_code, 200)
         self.assertTrue((self.c.root / "compose.yaml").exists())  # Recovery files retained.
+
+    def test_rollback_starts_the_services_applied_before_not_the_draft(self):
+        self.assertEqual(self.apply(self.save())["status"], "complete")
+        monitoring = deepcopy(self.c.view()["settings"]["monitoring"])
+        monitoring.update(accounting=False, vlans=False, websites=False)
+        view = self.save(monitoring=monitoring)
+        self.docker.fail = True
+        failed = self.apply(view)
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(failed["rollback_available"])
+        self.docker.fail = False
+        job = self.rollback(failed["plan_id"])
+        self.assertEqual(job["status"], "complete", job)
+        started = [call for call in self.docker.calls if call[0] == "start"][-1]
+        # Accounting ran before the draft turned it off, so it is started again.
+        self.assertIn("fortilens-usage", started[1])
+        self.assertNotIn("fortilens-usage", started[2])
 
     def test_injection_and_unsupported_config_fields_rejected(self):
         for value in (

@@ -37,6 +37,10 @@
   service's memory on a FortiGate with many interfaces.
 - Device details look each kept day up by the device instead of reading every
   daily row of every device.
+- **Restore Previous Configuration** starts the services of the configuration
+  that ran before the Apply. It started those of the draft it undid, so a
+  collector the draft turned off, such as accounting, stayed stopped while the
+  job said the previous configuration was restored.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 
