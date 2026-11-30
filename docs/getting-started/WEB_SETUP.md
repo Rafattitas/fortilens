@@ -394,8 +394,10 @@ Settings, secrets, Grafana dashboards, Prometheus/Loki data and the accounting
 database are not changed. No service is added. If any step fails, the previous
 source, environment, service code and images are restored automatically and the
 previous version is started again. A rollback, automatic or with
-`--rollback-upgrade`, restarts only the services that were running before the
-upgrade.
+`--rollback-upgrade`, recreates only the services the upgrade rebuilt and that
+were running before it. It does not wait for a service that was already
+unhealthy before the upgrade, and it starts the management units again even
+when one of its steps fails.
 
 To return to the previous version after a completed upgrade:
 

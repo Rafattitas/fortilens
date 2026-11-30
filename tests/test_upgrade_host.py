@@ -55,10 +55,15 @@ class FakeHost:
             s: self.tags.get(self.references[s]) for s in self.active if s in self.references
         }
         self.builds = 0
+        # Health by service; "unhealthy" stays so whatever image runs.
+        self.states = {}
 
     def _maybe_fail(self, name):
-        if self.fail == name:
-            self.fail = None
+        # `fail` names one failure, or a list of failures that each happen once.
+        pending = [self.fail] if isinstance(self.fail, str) else list(self.fail or [])
+        if name in pending:
+            pending.remove(name)
+            self.fail = pending
             raise upgrade.UpgradeError(
                 "The fortilens-usage service did not become healthy (unhealthy)."
             )
@@ -105,9 +110,16 @@ class FakeHost:
                 self.tags[self.references[service]] = "sha256:%064x" % (0xB00 + self.builds)
             self.containers[service] = self.tags[self.references[service]]
 
+    def health(self, service):
+        return self.states.get(service, "healthy")
+
     def wait_healthy(self, service):
         self.calls.append(("healthy", service))
         self._maybe_fail("healthy:" + service)
+        if self.health(service) == "unhealthy":
+            raise upgrade.UpgradeError(
+                "The " + service + " service did not become healthy (unhealthy)."
+            )
 
     def systemctl(self, *args):
         self.calls.append(("systemctl",) + args)
@@ -370,6 +382,99 @@ class UpgradeTests(unittest.TestCase):
             upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
         self.assertEqual((self.prefix / "venv/marker").read_text(), "old")
         self.assertEqual(self.journal()["status"], "FAILED")
+        # No service was rebuilt, so the restore recreates none.
+        self.assertFalse(self.compose_calls(host))
+
+    def test_a_failed_restore_still_starts_management(self):
+        started = ("run", "systemctl", "start", "fortilens-helper", "fortilens-web")
+        host = FakeHost(self.registry, fail=["healthy:fortilens-usage", "healthy:fortilens-usage"])
+        with self.assertRaisesRegex(SystemExit, "automatic restore did not finish"):
+            upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        self.assertEqual(host.calls[-1], started)
+        self.assertEqual(self.journal()["status"], "APPLYING")
+        self.assertEqual(
+            (self.prefix / "src/management/app.py").read_text(), "# previous version\n"
+        )
+        # The same for a rollback that fails.
+        host = FakeHost(self.registry, fail="healthy:fortilens-usage")
+        with self.assertRaises(SystemExit):
+            upgrade.rollback(self.prefix, host=host)
+        self.assertEqual(host.calls[-1], started)
+        self.assertEqual(self.journal()["status"], "APPLYING")
+
+    def test_a_service_unhealthy_before_the_upgrade_does_not_fail_the_restore(self):
+        host = FakeHost(self.registry)
+        host.states["fortilens-portal"] = "unhealthy"
+        with (
+            mock.patch("sys.stdout", new_callable=io.StringIO) as output,
+            self.assertRaisesRegex(SystemExit, "previous version was restored"),
+        ):
+            upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        journal = self.journal()
+        self.assertEqual(
+            (journal["status"], journal["unhealthy"]), ("FAILED", ["fortilens-portal"])
+        )
+        self.assertEqual(host.containers["fortilens-portal"], OLD_USAGE)
+        self.assertIn("Not waiting for fortilens-portal", output.getvalue())
+        self.assertEqual(host.calls[-1], ("web",))
+
+    def test_an_interruption_during_the_environment_swap_returns_the_previous_one(self):
+        (self.prefix / "src/management/requirements.txt").write_text("fastapi==0.0.1\n")
+        self.old_meta["source"] = install.source_files(self.prefix / "src")
+        (self.prefix / "installation.json").write_text(json.dumps(self.old_meta))
+        rename = Path.rename
+
+        def interrupted(path, target):
+            moved = rename(path, target)
+            if path.name == "venv":
+                raise KeyboardInterrupt
+            return moved
+
+        with (
+            mock.patch.object(Path, "rename", interrupted),
+            self.assertRaisesRegex(SystemExit, "Upgrade cancelled"),
+        ):
+            upgrade.upgrade(ROOT, self.prefix, host=FakeHost(self.registry), now=1_800_000_000)
+        self.assertEqual((self.prefix / "venv/marker").read_text(), "old")
+        self.assertFalse((self.prefix / "venv.new").exists())
+        self.assertEqual(self.journal()["status"], "FAILED")
+
+    def test_an_interrupted_upgrade_is_rolled_back_from_its_applying_record(self):
+        # The process ends during the environment swap and nothing restores it.
+        # An earlier version recorded the swap only after the first rename.
+        (self.prefix / "src/management/requirements.txt").write_text("fastapi==0.0.1\n")
+        self.old_meta["source"] = install.source_files(self.prefix / "src")
+        (self.prefix / "installation.json").write_text(json.dumps(self.old_meta))
+        rename = Path.rename
+
+        def killed(path, target):
+            moved = rename(path, target)
+            if path.name == "venv":
+                raise KeyboardInterrupt
+            return moved
+
+        with (
+            mock.patch.object(Path, "rename", killed),
+            mock.patch.object(upgrade, "restore", side_effect=KeyboardInterrupt),
+            self.assertRaisesRegex(SystemExit, "automatic restore did not finish"),
+        ):
+            upgrade.upgrade(ROOT, self.prefix, host=FakeHost(self.registry), now=1_800_000_000)
+        journal = self.journal()
+        self.assertEqual((journal["status"], journal["step"]), ("APPLYING", "management"))
+        del journal["venv_swapped"]
+        upgrade.write_journal(self.control, journal)
+        self.assertFalse((self.prefix / "venv").exists())
+        host = FakeHost(self.registry)
+        upgrade.rollback(self.prefix, host=host)
+        self.assertEqual((self.prefix / "venv/marker").read_text(), "old")
+        self.assertEqual(
+            (self.prefix / "src/management/app.py").read_text(), "# previous version\n"
+        )
+        self.assertEqual((self.stack / "usage/usage_service.py").read_text(), "# previous worker\n")
+        self.assertEqual(self.journal()["status"], "ROLLED_BACK")
+        # Services were never rebuilt, so none is recreated.
+        self.assertFalse(self.compose_calls(host))
+        self.assertEqual(host.calls[-1], ("web",))
 
     def test_interrupted_upgrade_or_running_deployment_blocks_a_new_upgrade(self):
         (self.control / "upgrades").mkdir()

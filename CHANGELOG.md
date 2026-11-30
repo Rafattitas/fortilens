@@ -84,6 +84,14 @@
   upgrade or `--rollback-upgrade` returns to them. No copy was kept, so a
   rollback ran the new image beside the previous code and still reported
   success. The upgrade refuses to start when it cannot find an image to keep.
+- The restore after a failed upgrade, and `--rollback-upgrade`, recreate only
+  the services the upgrade rebuilt. A failure before the rebuild, such as pip
+  unable to reach PyPI, no longer restarts the accounting service, the portal
+  and the receiver. A service that was unhealthy before the upgrade, such as
+  the receiver while Alloy is down, no longer fails the restore, and a restore
+  step that fails no longer leaves the management console stopped. An
+  interruption while the management environment was being replaced left none
+  to start; the previous one is now put back.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

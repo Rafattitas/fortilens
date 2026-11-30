@@ -248,21 +248,24 @@ class Host:
         # Removes the name only; Docker keeps any layer another image still uses.
         self.run("docker", "image", "rm", image, check=False, timeout=120)
 
+    def health(self, service):
+        """The container's health now, or its state when it has no health check."""
+        result = self.run(
+            "docker",
+            "inspect",
+            "-f",
+            "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
+            self.registry["project"] + "-" + service + "-1",
+            check=False,
+            timeout=30,
+        )
+        return (result.stdout.strip() or "missing") if result.returncode == 0 else "missing"
+
     def wait_healthy(self, service):
-        name = self.registry["project"] + "-" + service + "-1"
         state = "missing"
         for _ in range(72):
-            result = self.run(
-                "docker",
-                "inspect",
-                "-f",
-                "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
-                name,
-                check=False,
-                timeout=30,
-            )
-            state = result.stdout.strip() or "missing"
-            if state in ("healthy", "running") and result.returncode == 0:
+            state = self.health(service)
+            if state in ("healthy", "running"):
                 return
             if state == "unhealthy":
                 break
@@ -382,13 +385,16 @@ def saved_images(host, changes, running):
     return images
 
 
-def refresh_stack(host, source, stack, changes, project, label, running, images):
+def refresh_stack(
+    host, source, stack, changes, project, label, running, images, rebuilding=lambda d: None
+):
     """Copy new code into the stack, then rebuild only affected running services.
 
     A stopped service (a disabled collector keeps its definition) receives the
     new code but stays stopped; enabling it later in the console builds it.
     `images` (from saved_images) are tagged `-pre-<label>` first so they are
-    kept. Returns the stack directories whose services were rebuilt.
+    kept. `rebuilding` is told each stack directory before its services are
+    rebuilt. Returns the stack directories whose services were rebuilt.
     """
     available = host.services()
     refreshed = []
@@ -402,6 +408,7 @@ def refresh_stack(host, source, stack, changes, project, label, running, images)
             continue
         if directory not in images:
             raise UpgradeError("The " + built + " image was not saved; it is not rebuilt.")
+        rebuilding(directory)
         host.compose("up", "-d", "--no-deps", "--build", "--force-recreate", built)
         host.wait_healthy(built)
         for service in shared:
@@ -441,7 +448,11 @@ def restore_stack(host, stack, folder, journal):
         if saved.is_file():
             copy_like(Path(stack) / relative, saved.read_bytes())
     project = host.registry["project"]
-    for directory in affected(journal.get("stack", [])):
+    # Only services the upgrade began to rebuild run anything new. A journal from
+    # an earlier version does not record them, so every changed one is recreated.
+    rebuilt = journal["rebuilt"] if "rebuilt" in journal else affected(journal.get("stack", []))
+    unhealthy = set(journal.get("unhealthy", []))
+    for directory in rebuilt:
         if "images" in journal:
             saved = journal["images"].get(directory)
             if saved:
@@ -460,25 +471,41 @@ def restore_stack(host, stack, folder, journal):
                 host.tag(previous, image)
         for service in [s for s in SERVICES[directory] if s in available and s in running]:
             host.compose("up", "-d", "--no-deps", "--force-recreate", service, timeout=300)
+            if service in unhealthy:
+                # Not healthy before the upgrade either; waiting would fail the restore.
+                print("Not waiting for " + service + ": it was not healthy before the upgrade.")
+                continue
             host.wait_healthy(service)
 
 
 def restore(host, prefix, journal, access):
-    """Return management and service code to the saved previous version."""
+    """Return management and service code to the saved previous version.
+
+    The management units are started again even when a step fails, so a failed
+    restore does not leave the console stopped.
+    """
     control = Path(host.registry["control"])
     stack = Path(host.registry["installation"])
     folder = control / "upgrades" / journal["id"]
     host.run("systemctl", "stop", "fortilens-web", "fortilens-helper", check=False, timeout=120)
-    restore_source(prefix, folder)
-    install.put(Path(prefix) / "installation.json", (folder / "installation.json").read_bytes())
-    shutil.rmtree(Path(prefix) / "venv.new", ignore_errors=True)
-    previous_venv = Path(prefix) / "venv.previous"
-    if journal.get("venv_swapped") and previous_venv.is_dir():
+    try:
+        restore_source(prefix, folder)
+        install.put(Path(prefix) / "installation.json", (folder / "installation.json").read_bytes())
+        shutil.rmtree(Path(prefix) / "venv.new", ignore_errors=True)
+        previous_venv = Path(prefix) / "venv.previous"
         current = Path(prefix) / "venv"
-        if current.exists():
-            shutil.rmtree(current)
-        previous_venv.rename(current)
-    restore_stack(host, stack, folder, journal)
+        # The swap is recorded before it starts. An interruption between its two
+        # renames leaves no venv at all; the previous one is moved back then too.
+        if previous_venv.is_dir() and (journal.get("venv_swapped") or not current.exists()):
+            if current.exists():
+                shutil.rmtree(current)
+            previous_venv.rename(current)
+        restore_stack(host, stack, folder, journal)
+    except BaseException:
+        host.run(
+            "systemctl", "start", "fortilens-helper", "fortilens-web", check=False, timeout=120
+        )
+        raise
     host.systemctl("start", "fortilens-helper", "fortilens-web")
     host.wait_web(access)
 
@@ -528,6 +555,14 @@ def upgrade(source, prefix, host=None, now=None):
             )
     running = host.running()
     images = saved_images(host, changes, running)
+    # A restore does not wait for a service that was already unhealthy, for
+    # example a receiver while Alloy is down.
+    unhealthy = sorted(
+        service
+        for directory in images
+        for service in SERVICES[directory]
+        if service in running and host.health(service) not in ("healthy", "running", "starting")
+    )
     label = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
     folder = control / "upgrades" / label
     if folder.exists():
@@ -554,9 +589,17 @@ def upgrade(source, prefix, host=None, now=None):
         "stack": changes,
         "running": sorted(running),
         "images": images,
+        "unhealthy": unhealthy,
+        "rebuilt": [],
         "step": "prepare",
     }
     write_journal(control, journal)
+
+    def rebuilding(directory):
+        # Recorded before the build: a restore recreates only these services.
+        journal["rebuilt"].append(directory)
+        write_journal(control, journal)
+
     try:
         venv = host.build_venv(prefix, source / REQUIREMENTS) if requirements_changed else None
         journal["step"] = "management"
@@ -568,9 +611,11 @@ def upgrade(source, prefix, host=None, now=None):
             old = prefix / "venv.previous"
             if old.exists():
                 shutil.rmtree(old)
-            (prefix / "venv").rename(old)
+            # Recorded before the first rename, so an interruption between the
+            # two renames is still swapped back.
             journal["venv_swapped"] = True
             write_journal(control, journal)
+            (prefix / "venv").rename(old)
             venv.rename(prefix / "venv")
         host.validate(prefix)
         host.systemctl("start", "fortilens-helper", "fortilens-web")
@@ -578,7 +623,7 @@ def upgrade(source, prefix, host=None, now=None):
         journal["step"] = "services"
         write_journal(control, journal)
         refreshed = refresh_stack(
-            host, source, stack, changes, registry["project"], label, running, images
+            host, source, stack, changes, registry["project"], label, running, images, rebuilding
         )
         install.put(prefix / "installation.json", json.dumps({**meta, "source": new}, indent=2))
     except BaseException as failure:
