@@ -1,5 +1,6 @@
 """Exercise actual inline/browser transport functions with synthetic Node mocks."""
 
+import ast
 import json
 import re
 import shutil
@@ -529,6 +530,125 @@ let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',()=>{
             script.index("if(accounting&&report&&behind)"),
             script.index("if(accounting&&report&&(!lastLog||age>900))"),
         )
+
+
+RELOAD_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',()=>{
+ const store=new Map();
+ const c={sessionStorage:{getItem:k=>store.has(k)?store.get(k):null,
+  setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}};
+ vm.createContext(c);vm.runInContext(JSON.parse(input).source,c);
+ const a='https://console.invalid/?view=monitoring#monitoring',b='https://console.invalid/?view=wan#wan';
+ // The first load reloads; the load it leads to does not, whatever it finds.
+ assert.equal(c.reloadForInitialView(a),true);
+ assert.equal(c.reloadForInitialView(a),false);
+ assert.equal(store.size,0);
+ assert.equal(c.reloadForInitialView(a),true);
+ // Another destination, or a navigation that needed no reload, starts over.
+ assert.equal(c.reloadForInitialView(b),true);
+ c.forgetInitialReload();
+ assert.equal(c.reloadForInitialView(b),true);
+ // Without storage a loop cannot be told apart, so nothing reloads.
+ const blocked=()=>{throw Error('blocked')};
+ c.sessionStorage={getItem:blocked,setItem:blocked,removeItem:blocked};
+ assert.equal(c.reloadForInitialView(a),false);
+ c.forgetInitialReload();
+ process.stdout.write('PASS');
+});
+"""
+
+DEMO_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',async()=>{
+ const config=JSON.parse(input),frame={dataset:{}};let answered=null;
+ const c={URL,Response,location:{origin:'https://demo.invalid',href:'https://demo.invalid/fortilens/'},fetch(){},
+  FortiLensFixtures:{create:()=>({respond(url,options){answered=options;return null}})},
+  document:{readyState:'loading',addEventListener(){},getElementById:id=>id==='console-frame'?frame:null}};
+ c.window=c;c.top=c;
+ vm.createContext(c);vm.runInContext(config.source,c);
+ const load=href=>{frame.dataset={};delete frame.src;c.location.href=href;c.FortiLensDemoInitialView()};
+ const pages={};
+ for(const view of config.views){
+  load('https://demo.invalid/fortilens/?view='+view+'#'+view);
+  assert.equal(frame.dataset.initialView,view,'No initial page for '+view);
+  pages[view]=frame.src;
+ }
+ // A hash alone, or a view that is not embedded, leaves the frame to the console.
+ for(const href of ['https://demo.invalid/fortilens/#monitoring','https://demo.invalid/fortilens/?view=settings#settings']){
+  load(href);assert.equal(frame.src,undefined);assert.equal(frame.dataset.initialView,undefined);
+ }
+ await c.fetch('https://demo.invalid/fortilens/api/system');
+ process.stdout.write(JSON.stringify({pages,dashboard:answered.dashboard}));
+});
+"""
+
+
+def embedded_views():
+    """The views the management service names an initial page for."""
+    tree = ast.parse((ROOT / "management/app.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        targets = [getattr(target, "id", "") for target in getattr(node, "targets", [])]
+        if targets == ["EMBEDDED_VIEWS"]:
+            return sorted(ast.literal_eval(node.value))
+    raise LookupError("EMBEDDED_VIEWS not found")
+
+
+class InitialViewTests(unittest.TestCase):
+    """A direct load of an embedded view gets its frame without reloading forever."""
+
+    def run_node(self, harness, source, **config):
+        result = subprocess.run(
+            [NODE, "-e", harness],
+            input=json.dumps({"source": source, **config}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    @unittest.skipUnless(NODE, "Browser navigation tests require development-only Node.js.")
+    def test_the_console_reloads_at_most_once_for_its_initial_frame(self):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        names = ("reloadForInitialView", "forgetInitialReload")
+        parts = [re.search(r"(?m)^const INITIAL_RELOAD = .*;$", text).group(0)]
+        parts += [function_source(text, name) for name in names]
+        self.assertEqual(self.run_node(RELOAD_HARNESS, "\n".join(parts)), "PASS")
+
+    def test_navigation_asks_before_reloading_and_forgets_after(self):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        navigate = compact(function_source(text, "navigate"))
+        self.assertIn(
+            "$('console-frame').dataset.initialView!==page&&reloadForInitialView(route.href))",
+            navigate,
+        )
+        self.assertIn(
+            "if(state.initialNavigation)forgetInitialReload();state.initialNavigation=false;",
+            navigate,
+        )
+        # A reload that ends at sign-in may reload once more after it.
+        self.assertIn("forgetInitialReload();", compact(function_source(text, "signedOut")))
+
+    @unittest.skipUnless(NODE, "Demo navigation tests require development-only Node.js.")
+    def test_the_demo_names_an_initial_page_for_every_embedded_view(self):
+        views = embedded_views()
+        self.assertIn("monitoring", views)
+        source = (ROOT / "demo/demo.js").read_text(encoding="utf-8")
+        result = json.loads(self.run_node(DEMO_HARNESS, source, views=views))
+        pages = result["pages"]
+        # The Firewall dashboard starts on the page the demo answers as its link.
+        self.assertEqual(pages["monitoring"], result["dashboard"])
+        self.assertEqual(pages["monitoring"], "grafana.html")
+        build = (ROOT / "tools/build_demo.cjs").read_text(encoding="utf-8")
+        self.assertIn("write('grafana.html'", build)
+        sections = ast.literal_eval(re.search(r"const sections = (\[.*?\]);", build).group(1))
+        built = {"console/" + ("index" if s == "wan" else s) + ".html" for s in sections}
+        for view, page in pages.items():
+            if view != "monitoring":
+                with self.subTest(view=view):
+                    self.assertIn(page.split("#")[0], built)
 
 
 class JavaScriptSourceTests(unittest.TestCase):

@@ -653,6 +653,8 @@ function signedOut() {
   $('deployment').hidden = true;
   $('deployment-history').hidden = true;
   $('console-frame').removeAttribute('src');
+  // A reload that ends at sign-in may reload once more after it.
+  forgetInitialReload();
   $('workspace').hidden = true;
   $('auth').hidden = false;
   $('auth-form').reset();
@@ -1374,6 +1376,28 @@ function pageEnabled(page) {
               ? f.wan || f.sla || f.interfaces || f.server
               : true;
 }
+// Reload at most once per destination to get the frame in the initial HTML. A
+// load that still has none, such as a view with no initial page, builds the
+// frame itself instead of reloading again and again.
+const INITIAL_RELOAD = 'fortilens.initialReload';
+function reloadForInitialView(href) {
+  try {
+    if (sessionStorage.getItem(INITIAL_RELOAD) === href) {
+      sessionStorage.removeItem(INITIAL_RELOAD);
+      return false;
+    }
+    sessionStorage.setItem(INITIAL_RELOAD, href);
+    return true;
+  } catch {
+    // Without storage a loop cannot be detected, so do not reload.
+    return false;
+  }
+}
+function forgetInitialReload() {
+  try {
+    sessionStorage.removeItem(INITIAL_RELOAD);
+  } catch {}
+}
 function navigate(page) {
   // Status was merged into Health; its old links still arrive.
   if (page === 'overview') page = 'diagnostics';
@@ -1388,13 +1412,19 @@ function navigate(page) {
   route.hash = page;
   // Legacy hash links remain valid. If the server could not know that first
   // destination (including immediately after sign-in), request its initial HTML.
-  if (state.initialNavigation && embedded && $('console-frame').dataset.initialView !== page) {
+  if (
+    state.initialNavigation &&
+    embedded &&
+    $('console-frame').dataset.initialView !== page &&
+    reloadForInitialView(route.href)
+  ) {
     $('workspace').hidden = true;
     $('workspace-loading').hidden = false;
     if (route.href === location.href) location.reload();
     else location.replace(route.href);
     return;
   }
+  if (state.initialNavigation) forgetInitialReload();
   state.initialNavigation = false;
   $('workspace').classList.toggle('console-mode', embedded);
   document.title = titles[page][0] + ' · FortiLens';

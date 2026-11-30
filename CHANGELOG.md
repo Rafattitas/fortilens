@@ -110,6 +110,10 @@
   counted while every accounting check passed. `accounting_poll` names the
   engine's last error and fails when processing stopped at the accounting
   database limit; that showed only as "catching up".
+- The online demo opens the **Firewall dashboard** when a link to it is
+  opened or the page is reloaded on it. It reloaded endlessly. The console
+  now reloads at most once to load a view opened directly; if the page that
+  comes back still has no frame for the view, it loads the view itself.
 
 ### Internal
 

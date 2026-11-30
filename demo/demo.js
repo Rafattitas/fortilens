@@ -4,6 +4,8 @@
 (function () {
   'use strict';
   const fixtures = window.FortiLensFixtures.create(Date.now());
+  // The Firewall dashboard page, which stands in for Grafana.
+  const DASHBOARD = 'grafana.html';
   const original = window.fetch.bind(window);
   const json = (status, payload) => new Response(JSON.stringify(payload), {status, headers: {'Content-Type': 'application/json'}});
   const readOnly = {
@@ -22,17 +24,19 @@
       return Promise.resolve(json(200, fixtures.preview(kind)));
     }
     if (method !== 'GET') return Promise.resolve(json(403, readOnly));
-    const answer = fixtures.respond(url, {dashboard: 'grafana.html', jitter: 0.85 + Math.random() * 0.3});
+    const answer = fixtures.respond(url, {dashboard: DASHBOARD, jitter: 0.85 + Math.random() * 0.3});
     return Promise.resolve(answer ? json(answer.status, answer.payload) : json(404, {error: 'not_found', message: 'This view is not part of the online demo.'}));
   };
 
   if (window.top !== window) return;
   // The management service names the first embedded view in its HTML; a static
   // site cannot, so the demo does the same right after the frame is parsed.
+  // Every embedded view needs an entry here, or loading it directly reloads once
+  // and then builds the frame itself.
   const initialViews = {
     devices: 'console/devices.html#overview', vlans: 'console/vlans.html#overview', reports: 'console/reports.html#reports',
     applications: 'console/applications.html#applications', websites: 'console/websites.html#websites', live: 'console/live.html#live',
-    wan: 'console/index.html#wan', quality: 'console/index.html#quality',
+    wan: 'console/index.html#wan', quality: 'console/index.html#quality', monitoring: DASHBOARD,
   };
   window.FortiLensDemoInitialView = function () {
     const view = new URL(location.href).searchParams.get('view');
