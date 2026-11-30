@@ -121,6 +121,11 @@
   key and a wrong path, and that the console proxy of an applied configuration
   refuses traversal and unlisted paths with their exact errors. The earlier
   console test used an unapplied configuration, which is refused anyway.
+- Upgrade tests cover a new management version that cannot read the
+  configuration after its environment was replaced, one whose console does not
+  answer, and a restore whose console does not answer, finished by
+  `--rollback-upgrade`. The real installer CI job now upgrades its installation
+  to a changed source and rolls it back, checking the services after each.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

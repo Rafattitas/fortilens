@@ -189,6 +189,23 @@ jobs:
           test "$(id -nG fortilens | tr ' ' '\n' | grep -c '^docker$')" = 0
       - name: Accept actual host services and disposable monitoring deployment
         run: sudo env GITHUB_ACTIONS=true /opt/fortilens/venv/bin/python tests/integration/integration_management.py --installed
+      - name: Upgrade to a changed source, then roll back
+        shell: bash
+        run: |
+          installed=/opt/fortilens/src/management/__init__.py
+          healthy() {
+            sudo systemctl is-active --quiet fortilens-helper fortilens-web
+            health="$(curl -fsS http://127.0.0.1:3030/health)"
+            grep -q '"independent_of_monitoring":true' <<< "$health"
+          }
+          echo '# Upgrade check on a disposable runner' >> management/__init__.py
+          sudo ./install.sh --upgrade
+          healthy
+          sudo cmp management/__init__.py "$installed"
+          git checkout -- management/__init__.py
+          sudo ./install.sh --rollback-upgrade
+          healthy
+          sudo cmp management/__init__.py "$installed"
       - name: Show sanitized service logs on failure
         if: failure()
         run: |

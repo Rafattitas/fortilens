@@ -476,6 +476,62 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse(self.compose_calls(host))
         self.assertEqual(host.calls[-1], ("web",))
 
+    def assert_previous_management_restored(self, host):
+        journal = self.journal()
+        self.assertEqual((journal["status"], journal["failed_step"]), ("FAILED", "management"))
+        self.assertEqual(
+            (self.prefix / "src/management/app.py").read_text(), "# previous version\n"
+        )
+        self.assertEqual(json.loads((self.prefix / "installation.json").read_text()), self.old_meta)
+        self.assertEqual((self.prefix / "venv/marker").read_text(), "old")
+        self.assertFalse((self.prefix / "venv.new").exists())
+        # The failure came before the services, so none was rebuilt or recreated.
+        self.assertEqual((self.stack / "usage/usage_service.py").read_text(), "# previous worker\n")
+        self.assertFalse(self.compose_calls(host))
+        self.assertEqual(
+            host.calls[-2:],
+            [("systemctl", "start", "fortilens-helper", "fortilens-web"), ("web",)],
+        )
+
+    def test_a_new_environment_that_cannot_read_the_configuration_is_swapped_back(self):
+        (self.prefix / "src/management/requirements.txt").write_text("fastapi==0.0.1\n")
+        self.old_meta["source"] = install.source_files(self.prefix / "src")
+        (self.prefix / "installation.json").write_text(json.dumps(self.old_meta))
+        host = FakeHost(self.registry, fail="validate")
+        with self.assertRaisesRegex(SystemExit, "previous version was restored"):
+            upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        self.assertTrue(self.journal()["venv_swapped"])
+        self.assertFalse((self.prefix / "venv.previous").exists())
+        self.assert_previous_management_restored(host)
+        # The new version never started.
+        self.assertEqual([c for c in host.calls if c == ("web",)], [("web",)])
+
+    def test_a_new_console_that_does_not_answer_is_replaced_by_the_previous_one(self):
+        host = FakeHost(self.registry, fail="web")
+        with self.assertRaisesRegex(SystemExit, "previous version was restored"):
+            upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        self.assert_previous_management_restored(host)
+        # The new console was started and checked, then stopped for the restore.
+        stop = ("run", "systemctl", "stop", "fortilens-web", "fortilens-helper")
+        self.assertLess(host.calls.index(("web",)), host.calls.index(stop))
+
+    def test_a_restore_whose_console_does_not_answer_is_finished_by_a_rollback(self):
+        host = FakeHost(self.registry, fail=["web", "web"])
+        with self.assertRaisesRegex(SystemExit, "automatic restore did not finish"):
+            upgrade.upgrade(ROOT, self.prefix, host=host, now=1_800_000_000)
+        self.assertEqual(self.journal()["status"], "APPLYING")
+        with self.assertRaisesRegex(SystemExit, "interrupted"):
+            upgrade.upgrade(ROOT, self.prefix, host=FakeHost(self.registry))
+        host = FakeHost(self.registry)
+        upgrade.rollback(self.prefix, host=host)
+        self.assertEqual(self.journal()["status"], "ROLLED_BACK")
+        self.assertEqual(
+            (self.prefix / "src/management/app.py").read_text(), "# previous version\n"
+        )
+        self.assertEqual(json.loads((self.prefix / "installation.json").read_text()), self.old_meta)
+        self.assertFalse(self.compose_calls(host))
+        self.assertEqual(host.calls[-1], ("web",))
+
     def test_interrupted_upgrade_or_running_deployment_blocks_a_new_upgrade(self):
         (self.control / "upgrades").mkdir()
         upgrade.journal_path(self.control).write_text(
