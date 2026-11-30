@@ -70,6 +70,10 @@
   out while still reporting the copy as verified, so after switching to the
   copy past Applications were empty and Websites coverage showed 0. A table it
   does not know now stops the copy. `--slim` verifies these tables as well.
+- With a fixed accounting timezone whose clock change skips midnight, such as
+  Africa/Cairo, the spring-forward day starts at 01:00 and counts as a whole
+  day. It was treated as part of a day, so "Last 7 days" covering it failed with
+  "Partial-day detail expired" and Websites refused periods starting on it.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

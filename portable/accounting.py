@@ -290,6 +290,17 @@ def zone_fields(config, at_ns):
     return {"timezone": name, "timezone_label": "FortiGate time (" + offset_label(offset) + ")"}
 
 
+def day_start_ns(day, zone):
+    """When the local `day` starts. Where a clock change skips midnight, as on
+    Egypt's spring-forward day, the day starts at its first existing time."""
+    return timestamp_ns(datetime.combine(day, datetime.min.time(), zone).isoformat())
+
+
+def starts_day(ns, zone):
+    """True when `ns` is the first instant of its local day."""
+    return ns == day_start_ns(datetime.fromtimestamp(ns // NS, zone).date(), zone)
+
+
 def period_bounds(period, at, zone, *, start=None, end=None):
     at_ns = timestamp_ns(at)
     zone = zone if isinstance(zone, tzinfo) else tz(zone)
@@ -947,9 +958,7 @@ class StoreReports:
         start_local = datetime.fromtimestamp(start // NS, zone)
         end_local = datetime.fromtimestamp(end // NS, zone)
         first_full = start_local.date() + (
-            timedelta(days=1)
-            if (start_local.hour or start_local.minute or start_local.second or start % NS)
-            else timedelta()
+            timedelta() if starts_day(start, zone) else timedelta(days=1)
         )
         last_full_end = end_local.date()
         whole = (
@@ -1216,15 +1225,11 @@ class StoreReports:
             datetime.fromtimestamp(start // NS, zone),
             datetime.fromtimestamp(end // NS, zone),
         )
-
-        def midnight(moment, ns):
-            return (moment.hour, moment.minute, moment.second) == (0, 0, 0) and ns % NS == 0
-
-        if not midnight(first, start):
+        if not starts_day(start, zone):
             raise ValueError(
                 "Website totals are kept per day; choose a period that starts at midnight"
             )
-        if midnight(last, end):
+        if starts_day(end, zone):
             final = last.date() - timedelta(days=1)
         elif last.date() == datetime.fromtimestamp(timestamp_ns(now) // NS, zone).date():
             final = last.date()
@@ -1407,9 +1412,7 @@ class StoreReports:
         start_local = datetime.fromtimestamp(start // NS, zone)
         end_local = datetime.fromtimestamp(end // NS, zone)
         first_full = start_local.date() + (
-            timedelta(days=1)
-            if (start_local.hour or start_local.minute or start_local.second or start % NS)
-            else timedelta()
+            timedelta() if starts_day(start, zone) else timedelta(days=1)
         )
         last_full_end = end_local.date()
         for row in self.db.execute(
