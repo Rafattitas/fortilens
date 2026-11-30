@@ -111,6 +111,13 @@
   engine's last error and fails when processing stopped at the accounting
   database limit; that showed only as "catching up".
 
+### Internal
+
+- The Python 3.11 CI job and the packaged release run fail when a test is
+  skipped, as the Python 3.12 job already did. Management test modules skip
+  when they cannot be imported, so a management change that fails only on
+  Python 3.11 passed both with every management test skipped.
+
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 
 ### Upgrade

@@ -81,7 +81,9 @@ Node.js executable; Node is not added to the production installation. In CI the
 job that installs every dependency fails if any test is skipped, because a skip
 there means a test module could not be imported. Run the suite once more on
 Python 3.11 with only `management/requirements-test.txt` installed to cover the
-oldest supported management Python.
+oldest supported management Python; that job and the packaged release run fail
+on a skip too (the release run allows only the Git file-list check, since an
+extracted archive has no `.git`).
 
 Ruff uses a deliberately small correctness ruleset, and `ruff format` formats
 every Python file. Import order is enforced for the files listed above. Do not
