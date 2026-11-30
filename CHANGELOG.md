@@ -104,6 +104,12 @@
   installer now stops
   first and names the package, instead of failing later with "Required host
   operation failed: python3".
+- Diagnostics warn (`accounting_scope`) when, for an hour, logs come only from
+  another FortiGate serial number or VDOM, and name it. After a FortiGate
+  replacement or an HA failover to a unit with another serial, nothing was
+  counted while every accounting check passed. `accounting_poll` names the
+  engine's last error and fails when processing stopped at the accounting
+  database limit; that showed only as "catching up".
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

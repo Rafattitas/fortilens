@@ -727,7 +727,34 @@ class Engine:
             last_failure_seconds=store.state("last_failure_seconds"),
             loki_timestamps_at_receipt=self.config.get("loki_receive_timestamps", False),
         )
+        # Present once a record arrived after this was introduced.
+        details.update(store.state("source_scope") or {})
         return details
+
+    def _note_scope(self, result):
+        """Totals of new records from the configured FortiGate and VDOM and from
+        any other, with the newest other source, kept for doctor.
+
+        Records from another serial number or VDOM, for example after the
+        FortiGate was replaced or an HA cluster failed over to a unit with
+        another serial, are received but never counted. Call inside a write.
+        """
+        inside, outside = result.get("in_scope_records", 0), result.get("unscoped_records", 0)
+        if not inside and not outside:
+            return
+        scope = self.store.state("source_scope") or {}
+        scope["in_scope_records"] = scope.get("in_scope_records", 0) + inside
+        scope["unscoped_records"] = scope.get("unscoped_records", 0) + outside
+        if result.get("last_in_scope_ns") is not None:
+            scope["last_in_scope_ns"] = max(
+                result["last_in_scope_ns"], scope.get("last_in_scope_ns") or 0
+            )
+        other = result.get("last_unscoped")
+        if other and other["record_ns"] >= (scope.get("last_unscoped_ns") or 0):
+            scope["last_unscoped_ns"] = other["record_ns"]
+            scope["last_unscoped_devid"] = other["devid"]
+            scope["last_unscoped_vd"] = other["vd"]
+        self.store.set_state("source_scope", scope)
 
     def inventory(self):
         with self._read_snapshot() as (store, _version):
@@ -1120,6 +1147,7 @@ class Engine:
                     self.store.set_state("last_batch_records", len(records))
                     self.store.set_state("last_batch", result)
                     self.store.set_state("last_query_requests", budget["requests"])
+                    self._note_scope(result)
         else:
             with self.lock, self.store.db:
                 self.store.set_state("last_poll_seconds", now)
@@ -1164,6 +1192,7 @@ class Engine:
                 with self.store.db:
                     found = self.store.state("late_records_found", 0) + result["new_events"]
                     self.store.set_state("late_records_found", found)
+                    self._note_scope(result)
             self._late_seen[a] = held
             reread += 1
         return reread

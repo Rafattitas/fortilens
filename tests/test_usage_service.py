@@ -153,6 +153,34 @@ class UsageServiceTests(unittest.TestCase):
         self.assertEqual(len(result["devices"]), 2)
         self.assertEqual(len(result["vlans"]), 2)
 
+    def test_diagnostics_report_records_from_another_fortigate(self):
+        store = a.Store(":memory:", {**CONFIG, "expected_devid": "FG-FIXTURE"}, INVENTORY)
+        self.addCleanup(store.close)
+        engine = u.Engine(store, fetch=raw_api([]))
+        self.assertNotIn("unscoped_records", engine.diagnostics())
+        with store.db:
+            store.set_state("checkpoint_ns", a.timestamp_ns("2026-10-20T11:59:00Z"))
+        batches = [
+            [record("2026-10-20T12:00:00Z")],
+            [
+                record("2026-10-20T12:01:00Z", sessionid="20", devid="FG-REPLACEMENT"),
+                record("2026-10-20T12:01:30Z", sessionid="21", devid="FG-REPLACEMENT"),
+            ],
+        ]
+        for minute, batch in zip((12, 14), batches):
+            with unittest.mock.patch.object(
+                engine.loki, "read", return_value=(batch, {"requests": 1})
+            ):
+                engine.poll(a.timestamp_ns(f"2026-10-20T{minute}:05:00Z") / a.NS)
+        details = engine.diagnostics()
+        self.assertEqual((details["in_scope_records"], details["unscoped_records"]), (1, 2))
+        self.assertEqual(details["last_in_scope_ns"], a.timestamp_ns("2026-10-20T12:00:00Z"))
+        self.assertEqual(details["last_unscoped_ns"], a.timestamp_ns("2026-10-20T12:01:30Z"))
+        self.assertEqual(
+            (details["last_unscoped_devid"], details["last_unscoped_vd"]),
+            ("FG-REPLACEMENT", "root"),
+        )
+
     def test_malformed_input_is_quarantined_without_stalling_valid_records(self):
         store = a.Store(":memory:", CONFIG, INVENTORY)
         self.addCleanup(store.close)

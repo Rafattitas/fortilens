@@ -238,6 +238,39 @@ def zone_of(config):
     return config.get("_zone") or tz(config["accounting_timezone"])
 
 
+def unscoped(fields, config):
+    """A record from another VDOM, or from another FortiGate once a serial is bound.
+
+    Such records are received and classified UNSCOPED_SOURCE; they never count.
+    """
+    return fields.get("vd") != config.get("vdom") or bool(
+        config.get("expected_devid") and fields.get("devid") != config["expected_devid"]
+    )
+
+
+def source_label(value):
+    """A serial number or VDOM name read from a log, or None if it is not one."""
+    valid = isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value)
+    return value if valid else None
+
+
+def note_scope(scope, event, config):
+    """Count one newly delivered record as in or out of scope, for doctor."""
+    stamp, fields = event["record_ns"], event["fields"]
+    if not unscoped(fields, config):
+        scope["in_scope_records"] += 1
+        if scope["last_in_scope_ns"] is None or stamp > scope["last_in_scope_ns"]:
+            scope["last_in_scope_ns"] = stamp
+        return
+    scope["unscoped_records"] += 1
+    if scope["last_unscoped"] is None or stamp >= scope["last_unscoped"]["record_ns"]:
+        scope["last_unscoped"] = {
+            "record_ns": stamp,
+            "devid": source_label(fields.get("devid")),
+            "vd": source_label(fields.get("vd")),
+        }
+
+
 def contract_change_allowed(existing, contract):
     """Forward-only changes an existing store accepts.
 
@@ -676,9 +709,7 @@ def derive_session(events, inventory, config):
         )
         if evidence:
             flags.extend(evidence.get("flags", []))
-        if f.get("vd") != config.get("vdom") or (
-            config.get("expected_devid") and f.get("devid") != config["expected_devid"]
-        ):
+        if unscoped(f, config):
             cls = "UNSCOPED_SOURCE"
         if unsupported(f):
             cls = "UNSUPPORTED_RECORD"
@@ -2288,6 +2319,13 @@ class Store(StoreReports):
                 rejected.append(digest([self.config.get("source_id"), record]))
         affected, inserted, repeated, singletons = set(), 0, 0, 0
         added = defaultdict(list)  # times of the events this batch adds, per session
+        # New records from the configured FortiGate and VDOM, and from any other.
+        scope = {
+            "in_scope_records": 0,
+            "unscoped_records": 0,
+            "last_in_scope_ns": None,
+            "last_unscoped": None,
+        }
         with self.db, self.ledger.write_unit(), self._rollup_batch():
             self._follow_fortigate_clock(normalized)
             maximum = self.delivery_max()
@@ -2312,6 +2350,7 @@ class Store(StoreReports):
                         if maximum is not None
                         else event["record_ns"]
                     )
+                    note_scope(scope, event, self.config)
                 if event["event_ns"] < self.state("ledger_floor_ns", 0):
                     if new_delivery:
                         self.set_state("late_rejections", self.state("late_rejections", 0) + 1)
@@ -2398,6 +2437,7 @@ class Store(StoreReports):
             "new_replay_candidates": repeated,
             "rejected_input_records": len(rejected),
             "affected_sessions": len(affected) + singletons,
+            **scope,
         }
 
     def prune(self, now, ledger_days=3, summary_days=400):
