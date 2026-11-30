@@ -239,6 +239,13 @@ def _decode_fields(value):
     return result
 
 
+def _later(where, params, after, stamp="stamp"):
+    """A session selection, limited to records later than `after` when given."""
+    if after is None:
+        return where, params
+    return where + " AND " + stamp + ">?", (*params, after)
+
+
 def _script(db, text):
     try:
         db.executescript("BEGIN IMMEDIATE;" + text + ";COMMIT;")
@@ -356,23 +363,35 @@ class LegacyLedger:
             (event["uid"], event["session"], event["event_ns"], json.dumps(event)),
         ).rowcount
 
-    def session_events(self, session, limit=10001):
+    def session_events(self, session, limit=10001, after=None):
+        """The session's events in time order; with `after`, only later ones."""
+        where, params = _later("session=?", (session,), after)
         return [
             json.loads(row[0])
             for row in self.db.execute(
-                "SELECT payload FROM events WHERE session=? ORDER BY stamp,uid LIMIT ?",
-                (session, limit),
+                "SELECT payload FROM events WHERE " + where + " ORDER BY stamp,uid LIMIT ?",
+                (*params, limit),
             )
         ]
 
-    def session_facts(self, session):
+    def stamp_before_newest(self, session, count):
+        """Time of the session's event just before its newest `count`, or None."""
+        row = self.db.execute(
+            "SELECT stamp FROM events WHERE session=? ORDER BY stamp DESC LIMIT 1 OFFSET ?",
+            (session, count),
+        ).fetchone()
+        return row[0] if row else None
+
+    def session_facts(self, session, after=None):
+        where, params = _later("session=?", (session,), after)
         return [
             json.loads(row[0])
-            for row in self.db.execute("SELECT payload FROM facts WHERE session=?", (session,))
+            for row in self.db.execute("SELECT payload FROM facts WHERE " + where, params)
         ]
 
-    def delete_session_facts(self, session):
-        self.db.execute("DELETE FROM facts WHERE session=?", (session,))
+    def delete_session_facts(self, session, after=None):
+        where, params = _later("session=?", (session,), after)
+        self.db.execute("DELETE FROM facts WHERE " + where, params)
 
     def insert_fact(self, fact, session):
         self.db.execute(
@@ -594,43 +613,52 @@ class CompactLedger:
                 self._unfactored_events.add(cursor.lastrowid)
         return cursor.rowcount
 
-    def session_events(self, session, limit=10001):
+    def session_events(self, session, limit=10001, after=None):
         result = []
         fresh = self._unfactored_events is not None
+        where, params = _later("e.session=?", (_hash(session),), after, "e.stamp")
         for row in self.db.execute(
-            self.EVENT_SELECT + " WHERE e.session=? ORDER BY e.stamp,e.uid LIMIT ?",
-            (_hash(session), limit),
+            self.EVENT_SELECT + " WHERE " + where + " ORDER BY e.stamp,e.uid LIMIT ?",
+            (*params, limit),
         ):
             fresh = fresh and row[0] in self._unfactored_events
             result.append(self._decode_event(row))
-        self._fresh_session = session if fresh and len(result) < limit else None
+        self._fresh_session = (session, after) if fresh and len(result) < limit else None
         return result
 
-    def session_facts(self, session):
-        # No old contribution can exist when every retained event was inserted
+    def stamp_before_newest(self, session, count):
+        """Time of the session's event just before its newest `count`, or None."""
+        row = self.db.execute(
+            "SELECT stamp FROM compact_events WHERE session=? ORDER BY stamp DESC LIMIT 1 OFFSET ?",
+            (_hash(session), count),
+        ).fetchone()
+        return row[0] if row else None
+
+    def session_facts(self, session, after=None):
+        # No old contribution can exist when every selected event was inserted
         # in this write unit and is still known not to have a fact.
-        if self._unfactored_events is not None and self._fresh_session == session:
-            self._last_fact_count = (session, 0)
+        if self._unfactored_events is not None and self._fresh_session == (session, after):
+            self._last_fact_count = ((session, after), 0)
             return []
+        where, params = _later("e.session=?", (_hash(session),), after, "e.stamp")
         result = [
             self._decode_fact(r)
             for r in self.db.execute(
-                self.FACT_SELECT + " WHERE e.session=? ORDER BY f.id", (_hash(session),)
+                self.FACT_SELECT + " WHERE " + where + " ORDER BY f.id", params
             )
         ]
         if self._unfactored_events is not None:
-            self._last_fact_count = (session, len(result))
+            self._last_fact_count = ((session, after), len(result))
         return result
 
-    def delete_session_facts(self, session):
+    def delete_session_facts(self, session, after=None):
         cached, self._last_fact_count = self._last_fact_count, None
         self._fresh_session = None
-        if cached == (session, 0):
+        if cached == ((session, after), 0):
             return
-        self.db.execute(
-            "DELETE FROM compact_facts WHERE event_id IN (SELECT id FROM compact_events WHERE session=?)",
-            (_hash(session),),
-        )
+        where, params = _later("session=?", (_hash(session),), after)
+        events = "SELECT id FROM compact_events WHERE " + where
+        self.db.execute("DELETE FROM compact_facts WHERE event_id IN (" + events + ")", params)
 
     def insert_fact(self, fact, session, *, ordinal=None):
         self._fresh_session = None

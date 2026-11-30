@@ -60,6 +60,11 @@
   address. Successful ones counted too, so behind a local proxy, where every
   browser has the same address, signing in often could lock everyone out for a
   minute. Checking a password no longer holds up every signed-in request.
+- One session with more than 10,000 retained records, such as a camera or VPN
+  connection logged every 2 minutes with ledger retention raised to 30 days,
+  stopped all usage accounting: every batch was refused and read again. Such a
+  session now keeps its older records as counted and derives only its newest
+  10,000 again. Its records are flagged and the processing details count it.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

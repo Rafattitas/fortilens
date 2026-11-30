@@ -237,7 +237,10 @@ Processing state: `checkpoint_ns`, `last_delivery_ns`, `last_received_event_ns`,
 `processing_lag_seconds`, `last_poll_ok`, `last_error`, `parser_rejections`,
 `late_rejections`, `replay_candidates`, `ledger_floor_ns`, `summary_floor_day`,
 `inventory_available`, `source_identity_bound`, `app_ids_seen` and `fortigate`
-(FortiOS version and Live usage support).
+(FortiOS version and Live usage support). `long_sessions` (sessions that went
+over 10,000 retained records, whose older records stay as counted) and
+`long_session_uncounted_records` (later-arriving records older than such a
+session's newest 10,000, kept but not counted) appear once they are not zero.
 
 ### `/metrics`
 

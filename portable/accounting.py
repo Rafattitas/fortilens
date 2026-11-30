@@ -113,6 +113,9 @@ UINT64 = 2**64 - 1
 NS = 1000000000
 # Free pages kept for reuse before space goes back to the filesystem.
 RECLAIM_RESERVE_BYTES = 256 * 1024**2
+# A session with more retained events derives only its newest ones again.
+SESSION_EVENTS_LIMIT = 10000
+LONG_SESSION_FLAG = "long_session_partly_recomputed"
 
 
 class ReportTooLarge(Exception):
@@ -1709,6 +1712,12 @@ class StoreReports:
             app_ids = self.db.execute("SELECT count(*) FROM app_catalog").fetchone()[0]
         except sqlite3.OperationalError:
             app_ids = None
+        # Listed once a session went over SESSION_EVENTS_LIMIT (see _derive_again).
+        long_sessions = {
+            key: self.state(key)
+            for key in ("long_sessions", "long_session_uncounted_records")
+            if self.state(key)
+        }
         return {
             "app_ids_seen": app_ids,
             "checkpoint_ns": self.state("checkpoint_ns"),
@@ -1723,6 +1732,7 @@ class StoreReports:
             "traffic_coverage": "UNKNOWN",
             "source_identity_bound": bool(self.config.get("expected_devid")),
             "inventory_available": bool(self.inventory.get("interfaces")),
+            **long_sessions,
         }
 
 
@@ -2212,6 +2222,50 @@ class Store(StoreReports):
             return
         self._put("device_profile", key, {**profile, "event_ns": fact["event_ns"]})
 
+    def _derive_again(self, session, added):
+        """Take a session's facts back out and derive them again from its events.
+
+        A session with more than SESSION_EVENTS_LIMIT retained events keeps the
+        facts of its older events as counted. Only the newest events are derived
+        again, from a baseline anchor made of the last older event, as pruning
+        does, so one long session never stops ingestion. Their facts are
+        flagged; a new record older than the cut is kept but not counted.
+        """
+        cut = self.ledger.stamp_before_newest(session, SESSION_EVENTS_LIMIT)
+        rows = self.ledger.session_events(session, limit=SESSION_EVENTS_LIMIT + 1, after=cut)
+        events, anchor = rows, None
+        if cut is not None:
+            same_stamp = self.ledger.latest_session_events_before(session, cut + 1)
+            uid, event = max(same_stamp, key=lambda row: event_order(row[1]))
+            fact = self.ledger.event_fact(uid)
+            seed = fact["generation_seed"] if fact else event.get("generation_seed", uid)
+            anchor = {**event, "anchor": True, "generation_seed": seed}
+            events = [anchor, *rows]
+            if self.ledger.stamp_before_newest(session, SESSION_EVENTS_LIMIT + len(added)) is None:
+                # Over the limit only since this batch: count the session once.
+                self.set_state("long_sessions", self.state("long_sessions", 0) + 1)
+            late = sum(stamp <= cut for stamp in added)
+            if late:
+                total = self.state("long_session_uncounted_records", 0) + late
+                self.set_state("long_session_uncounted_records", total)
+        labels = {row["uid"]: row.get("meta") or {} for row in rows}
+        site_now = self._session_site(session) if self._websites_since is not None else None
+        site_before = self._batch["sites_before"].get(session, site_now)
+        for old in self.ledger.session_facts(session, after=cut):
+            self._rollup(old, -1)
+            self._app_rollup(old, labels.get(old["uid"], {}), -1)
+            self._site_rollup(old, site_before, -1)
+        self.ledger.delete_session_facts(session, after=cut)
+        for fact in derive_session(events, self.inventory, self.config):
+            if anchor is not None:
+                if fact["uid"] == anchor["uid"]:
+                    continue
+                fact["flags"] = sorted({*fact["flags"], LONG_SESSION_FLAG})
+            self.ledger.insert_fact(fact, session)
+            self._rollup(fact, 1)
+            self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
+            self._site_rollup(fact, site_now, 1)
+
     def ingest(self, records, *, checkpoint=None):
         if len(records) > 30000:
             raise ValueError("Batch exceeds bounded ingestion size")
@@ -2224,6 +2278,7 @@ class Store(StoreReports):
             except (ValueError, TypeError, KeyError):
                 rejected.append(digest([self.config.get("source_id"), record]))
         affected, inserted, repeated, singletons = set(), 0, 0, 0
+        added = defaultdict(list)  # times of the events this batch adds, per session
         with self.db, self.ledger.write_unit(), self._rollup_batch():
             self._follow_fortigate_clock(normalized)
             maximum = self.delivery_max()
@@ -2315,27 +2370,11 @@ class Store(StoreReports):
                 repeated += bool(new_delivery and not new_event)
                 if new_event:
                     affected.add(event["session"])
+                    added[event["session"]].append(event["event_ns"])
             # Sorted: a set's order varies between processes, and the first fact of a
             # daily row supplies its representative identifiers.
             for session in sorted(affected):
-                rows = self.ledger.session_events(session, limit=10001)
-                if len(rows) > 10000:
-                    raise ValueError(
-                        "Session exceeds safe recomputation size; checkpoint not advanced"
-                    )
-                labels = {row["uid"]: row.get("meta") or {} for row in rows}
-                site_now = self._session_site(session) if self._websites_since is not None else None
-                site_before = self._batch["sites_before"].get(session, site_now)
-                for old in self.ledger.session_facts(session):
-                    self._rollup(old, -1)
-                    self._app_rollup(old, labels.get(old["uid"], {}), -1)
-                    self._site_rollup(old, site_before, -1)
-                self.ledger.delete_session_facts(session)
-                for fact in derive_session(rows, self.inventory, self.config):
-                    self.ledger.insert_fact(fact, session)
-                    self._rollup(fact, 1)
-                    self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
-                    self._site_rollup(fact, site_now, 1)
+                self._derive_again(session, added.get(session, ()))
             self._flush_rollups()
             self.set_state("replay_candidates", self.state("replay_candidates", 0) + repeated)
             self.set_state("delivery_max_ns", maximum)
