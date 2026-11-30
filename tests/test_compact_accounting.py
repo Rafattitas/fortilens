@@ -1020,7 +1020,8 @@ class CompactVersionTwoTests(unittest.TestCase):
         self.assertEqual(
             set(result["verified"]),
             {"deliveries", "daily", "quality", "state", "events", "facts", "reports"}
-            | {"app_catalog", "app_daily", "device_profile", "session_site", "site_daily"},
+            | {"app_catalog", "app_daily", "device_profile", "person_daily", "session_site"}
+            | {"site_daily"},
         )
         with self.assertRaises(MigrationError):
             slim(self.compact_path, destination, min_free_bytes=0)

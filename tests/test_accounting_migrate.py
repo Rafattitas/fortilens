@@ -80,7 +80,7 @@ class AccountingMigrationTests(unittest.TestCase):
             new.report("2026-10-20T00:00:00Z", "2026-10-21T00:00:00Z"),
         )
 
-    def test_application_website_and_profile_history_is_copied_and_verified(self):
+    def test_application_website_people_and_profile_history_is_copied_and_verified(self):
         config = {**CONFIG, "accounting_websites": True}
         source, output = self.root / "summaries.sqlite", self.root / "summaries-copy.sqlite"
         store = Store(source, config, INVENTORY)
@@ -92,9 +92,11 @@ class AccountingMigrationTests(unittest.TestCase):
         site["fields"]["hostname"] = "www.example.com"
         labels = dict(app="Example", appid="12345", appcat="Video/Audio", apprisk="elevated")
         labels.update(osname="Synthetic OS", srchwvendor="Synthetic", devtype="Phone")
+        labels.update(user="synthetic.user")
         store.ingest([site, record(**labels)], checkpoint=100)
         store.close()
-        tables = ("app_catalog", "app_daily", "device_profile", "session_site", "site_daily")
+        tables = ("app_catalog", "app_daily", "device_profile", "person_daily", "session_site")
+        tables += ("site_daily",)
 
         def rows(path):
             with closing(sqlite3.connect(path)) as db:
@@ -114,6 +116,7 @@ class AccountingMigrationTests(unittest.TestCase):
         later = "2026-10-25T12:00:00Z"
         self.assertEqual(new.websites(*day, now=later), old.websites(*day, now=later))
         self.assertEqual(new.websites(*day, now=later)["sites"][0]["site"], "example.com")
+        self.assertEqual(new.people(*day, now=later), old.people(*day, now=later))
 
     def test_unknown_tables_are_refused_instead_of_dropped(self):
         with closing(sqlite3.connect(self.source)) as db, db:
