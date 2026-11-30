@@ -74,6 +74,11 @@
   Africa/Cairo, the spring-forward day starts at 01:00 and counts as a whole
   day. It was treated as part of a day, so "Last 7 days" covering it failed with
   "Partial-day detail expired" and Websites refused periods starting on it.
+- **Websites** keeps a session's link to its site while any record of the
+  session is kept. The link expired with the record that named the site, so a
+  later Application Control or Web Filter record for the same session counted
+  its bytes for the site a second time, and later traffic of the session was
+  not counted for the site.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

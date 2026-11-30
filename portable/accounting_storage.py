@@ -169,6 +169,14 @@ def _hash_text(value):
     return result
 
 
+def _session_key(value):
+    """A text session key as stored in compact rows; None when it is not one."""
+    try:
+        return _hash(value)
+    except ValueError:
+        return None
+
+
 @lru_cache(maxsize=256)
 def _class_text(value):
     return json.dumps(value)
@@ -421,6 +429,10 @@ class LegacyLedger:
             "DELETE FROM events WHERE session=? AND stamp<? AND uid!=?", (session, floor, keep_uid)
         )
 
+    def has_events_sql(self, column):
+        """SQL that holds while the session named by a text `column` has events."""
+        return "EXISTS (SELECT 1 FROM events WHERE events.session=" + column + ")"
+
     def event_fact(self, uid):
         row = self.db.execute("SELECT payload FROM facts WHERE uid=?", (uid,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -482,6 +494,8 @@ class CompactLedger:
         self.db = db
         # A read-only reader of a not-yet-upgraded version 1 file has no markers.
         self.has_skipped = skipped
+        # Session keys are stored as bytes here and as text beside the ledger.
+        db.create_function("fortilens_session_key", 1, _session_key, deterministic=True)
         self._event_cache = None
         self._fact_cache = None
         self._unfactored_events = None
@@ -722,6 +736,11 @@ class CompactLedger:
         where = "session=? AND stamp<?" + (" AND uid!=?" if keep_uid else "")
         params = (_hash(session), floor, _hash(keep_uid)) if keep_uid else (_hash(session), floor)
         self.db.execute("DELETE FROM compact_events WHERE " + where, params)
+
+    def has_events_sql(self, column):
+        """SQL that holds while the session named by a text `column` has events."""
+        key = "fortilens_session_key(" + column + ")"
+        return "EXISTS (SELECT 1 FROM compact_events WHERE compact_events.session=" + key + ")"
 
     def event_fact(self, uid):
         row = self.db.execute(self.FACT_SELECT + " WHERE e.uid=?", (_hash(uid),)).fetchone()

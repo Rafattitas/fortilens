@@ -2441,8 +2441,9 @@ class Store(StoreReports):
             )
             self.db.execute("DELETE FROM daily WHERE day<?", (cutoff,))
             self.db.execute("DELETE FROM app_daily WHERE day<?", (cutoff,))
-            # Website rows are kept for at most SITE_DAYS; session links only as
-            # long as the raw records they can still be joined to.
+            # Website rows are kept for at most SITE_DAYS; session links as long
+            # as their session keeps any record. A link dropped earlier let a
+            # later record link the session again and count its bytes twice.
             site_cutoff = (
                 datetime.fromtimestamp(
                     (timestamp_ns(now) - min(SITE_DAYS, summary_days) * 86400 * NS) // NS,
@@ -2452,7 +2453,11 @@ class Store(StoreReports):
                 .isoformat()
             )
             self.db.execute("DELETE FROM site_daily WHERE day<?", (site_cutoff,))
-            self.db.execute("DELETE FROM session_site WHERE event_ns<?", (floor,))
+            self.db.execute(
+                "DELETE FROM session_site WHERE event_ns<? AND NOT "
+                + self.ledger.has_events_sql("session_site.session"),
+                (floor,),
+            )
             self.db.execute("DELETE FROM quality WHERE day<?", (cutoff,))
             self.set_state("ledger_floor_ns", max(floor, self.state("ledger_floor_ns", 0)))
             self.set_state("summary_floor_day", cutoff)
