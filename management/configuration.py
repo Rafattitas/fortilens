@@ -325,6 +325,25 @@ class Configuration(CandidateMixin, PlansMixin):
             bound = destination(applied, key) if applied else None
         return list(bound or []) == wanted
 
+    def require_bound(self, key, settings, state=None, secret=None):
+        """Refuse to send the saved ``key`` secret to a server it was not entered for.
+
+        Save checks this for a new draft. Everything that sends a saved secret
+        checks it again, because a rollback can leave a draft naming another
+        server than the restored secret's.
+        """
+        if self.secret_bound(key, settings, state, secret):
+            return
+        code, label = SECRET_DESTINATIONS[key]
+        raise Problem(
+            code,
+            "The "
+            + label
+            + " server changed. Enter the "
+            + ("API token" if key == "token" else "mail password")
+            + " again: a saved one is only sent to the server it was entered for.",
+        )
+
     def notify_secrets(self):
         """Alert channel secrets: the stored file, overlaid by values saved in the draft."""
         stored = notifications.read_secrets(self.root / NOTIFY_SECRET)
@@ -539,18 +558,11 @@ class Configuration(CandidateMixin, PlansMixin):
                 "token": change.api_token is not None,
                 "smtp_password": "smtp_password" in sent,
             }
-            for key, (code, label) in SECRET_DESTINATIONS.items():
+            for key in SECRET_DESTINATIONS:
                 if entered[key]:
                     secret[key + "_for"] = destination(new, key)
-                elif not self.secret_bound(key, new, state, secret):
-                    raise Problem(
-                        code,
-                        "The "
-                        + label
-                        + " server changed. Enter the "
-                        + ("API token" if key == "token" else "mail password")
-                        + " again: a saved one is only sent to the server it was entered for.",
-                    )
+                else:
+                    self.require_bound(key, new, state, secret)
             # One state transaction owns draft and write-only secret values.
             # Secret staging does not alter active service credentials.
             secret["revision"] = state["revision"] + 1

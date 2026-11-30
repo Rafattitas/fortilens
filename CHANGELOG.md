@@ -41,6 +41,13 @@
   that ran before the Apply. It started those of the draft it undid, so a
   collector the draft turned off, such as accounting, stayed stopped while the
   job said the previous configuration was restored.
+- After a failed Apply or a rollback, Settings show the draft as saved but not
+  applied, and the configuration that runs as applied. Before, the draft was
+  marked applied, and Check the draft asked to save the form again.
+- A saved FortiGate API token or mail password is sent only to the server it
+  was entered for, also by Test Connection, interface discovery, Check the
+  draft and test messages. After a rollback a draft could name another server
+  than the restored secret's, and these sent the secret there.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 

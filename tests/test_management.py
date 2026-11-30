@@ -1594,6 +1594,87 @@ class ManagementTests(unittest.TestCase):
         self.assertIn("fortilens-usage", started[1])
         self.assertNotIn("fortilens-usage", started[2])
 
+    def test_a_failed_apply_keeps_the_draft_saved_but_not_applied(self):
+        self.assertEqual(self.apply(self.save())["status"], "complete")
+        applied = self.c.view()
+        view = self.save(token=TOKEN, site_name="Renamed before a failure")
+        self.docker.fail = True
+        failed = self.apply(view)
+        self.assertEqual((failed["status"], failed["configuration_restored"]), ("failed", True))
+        after = self.c.view()
+        # The earlier configuration runs; the draft is still a draft, not applied.
+        self.assertEqual(after["settings"]["site_name"], "Renamed before a failure")
+        self.assertEqual(after["revision"], view["revision"] + 1)
+        self.assertEqual(after["applied_revision"], applied["applied_revision"])
+        self.assertTrue(after["pending_changes"])
+        self.assertIn("site_name", [c["field"] for c in after["changes"]])
+        self.assertEqual(self.c.state()["applied"]["site_name"], applied["settings"]["site_name"])
+        # Its saved token moved with it, so it can be applied again without saving.
+        self.docker.fail = False
+        self.assertEqual(self.apply(after)["status"], "complete")
+        self.assertEqual(self.c.view()["settings"]["site_name"], "Renamed before a failure")
+        self.assertFalse(self.c.view()["pending_changes"])
+
+    def test_a_rolled_back_draft_never_sends_a_restored_secret_to_its_server(self):
+        import notifications
+
+        view = self.save()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["email"].update(
+            enabled=True,
+            host="smtp.example.com",
+            user="alerts",
+            sender="a@example.com",
+            to=["b@example.com"],
+        )
+        view = self.c.save(
+            {"revision": view["revision"], "settings": settings, "smtp_password": "mail-secret"}
+        )
+        self.assertEqual(self.apply(view)["status"], "complete")
+        applied = self.c.view()
+        # A draft naming other servers, with their own secrets, applied and rolled back.
+        settings = deepcopy(applied["settings"])
+        settings["fortigate_host"] = "203.0.113.9"
+        settings["notifications"]["email"]["host"] = "mail.example.net"
+        secrets = {
+            "api_token": "synthetic-other-token",
+            "replace_token": True,
+            "smtp_password": "other-secret",
+        }
+        view = self.c.save({"revision": applied["revision"], "settings": settings, **secrets})
+        job = self.apply(view)
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.rollback(job["plan_id"])["status"], "complete")
+        after = self.c.view()
+        self.assertEqual(after["settings"]["fortigate_host"], "203.0.113.9")
+        self.assertEqual(after["applied_revision"], applied["applied_revision"])
+        self.assertTrue(after["pending_changes"])
+        self.assertEqual(self.c.token(), TOKEN)  # The restored exporter credential.
+        # The restored token and password were entered for the earlier servers.
+        self.ops.device_get = Mock(side_effect=fake_device)
+        for operation in ("test", "discover", "prepare"):
+            with self.assertRaises(Problem) as caught:
+                self.ops.dispatch(operation, {"revision": after["revision"]})
+            self.assertEqual(caught.exception.code, "token_reentry_required", operation)
+        self.ops.device_get.assert_not_called()
+        report = {"subject": "FortiLens · Weekly report", "text": "T", "html": "<p>T</p>"}
+        attempts = {"notify_test": {"channel": "email"}, "notify_report": {"kind": "weekly"}}
+        with (
+            patch.object(notifications, "send") as send,
+            patch.object(self.ops, "usage_get", return_value=report),
+        ):
+            for operation, extra in attempts.items():
+                with self.assertRaises(Problem) as caught:
+                    self.ops.dispatch(operation, {"revision": after["revision"], **extra})
+                self.assertEqual(caught.exception.code, "password_reentry_required", operation)
+        send.assert_not_called()
+        # Entered again for the new servers, they are used there.
+        saved = self.c.save(
+            {"revision": after["revision"], "settings": after["settings"], **secrets}
+        )
+        self.ops.dispatch("test", {"revision": saved["revision"]})
+        self.assertEqual(self.ops.device_get.call_args.args[1], "synthetic-other-token")
+
     def test_injection_and_unsupported_config_fields_rejected(self):
         for value in (
             "host; touch /tmp/pwned",

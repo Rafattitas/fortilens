@@ -39,6 +39,10 @@ class PlansMixin:
                     "interrupted_draft",
                     "The last draft save was interrupted. Save the form again before preparing.",
                 )
+            # The candidate hands the saved token and mail password to the
+            # services, which send them to the servers this draft names.
+            for key in ("token", "smtp_password"):
+                self.require_bound(key, state["settings"], state, pending)
             # Resolve write-only CA operations before validating the effective
             # candidate. An applied CA must not invalidate its pending removal.
             baseline = deepcopy(baseline)
@@ -339,16 +343,31 @@ class PlansMixin:
                 if row["before"] is not None:
                     self.write_target(row, guarded(folder / "before", row["path"]).read_bytes())
                 # Newly created files/volumes are retained for recovery, never deleted.
+            # The files are again those of the configuration applied before this
+            # plan, so that one is recorded as applied. The saved draft stays a
+            # draft, shown as changes not applied, and its secrets stay bound to
+            # the servers they were entered for.
             previous = plan["previous"]
-            previous["revision"] = self.state()["revision"] + 1
-            previous["applied_revision"] = previous["revision"] if previous["configured"] else None
-            atomic(self.state_path, previous)
+            state = self.state()
+            revision = state["revision"] + 1
+            pending = load(self.secret_path, {})
+            if pending and pending.get("revision") == state["revision"]:
+                # The draft's write-only values move with it to the new revision.
+                pending["revision"] = revision
+                atomic(self.secret_path, pending)
+            state.update(
+                revision=revision,
+                configured=previous["configured"],
+                applied=previous.get("applied"),
+                applied_revision=previous.get("applied_revision"),
+            )
+            atomic(self.state_path, state)
             # Do not record a completed rollback before its configuration state
             # is durable. A failed state write keeps the plan recoverable.
             plan["status"] = "ROLLED_BACK"
             atomic(folder / "plan.json", plan)
             self.audit("configuration_rollback")
-            return previous
+            return state
 
     def prune_plans(self, keep):
         """Delete all but the newest reviewed plans; ``keep`` and running ones stay.
