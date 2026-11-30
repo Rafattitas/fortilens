@@ -13,6 +13,7 @@ from .compose_policy import (
     _container_port,
     _syslog_bindings,
     accounting_cpus,
+    accounting_memory_guard,
     loki_memory_guard,
     optional_probe_policy,
     prometheus_policy,
@@ -141,6 +142,13 @@ class CandidateMixin:
                     p.files[relative] = (p.stage / relative).read_bytes()
             for path in (p.stage / "usage").iterdir():
                 p.files["usage/" + path.name] = path.read_bytes()
+        if (
+            "fortilens-usage" in compose["services"]
+            and "fortilens-usage" in p.generated["services"]
+        ):
+            accounting_memory_guard(
+                compose["services"]["fortilens-usage"], p.generated["services"]["fortilens-usage"]
+            )
         if "fortilens-usage" in compose["services"] and p.settings.notifications.used():
             # Telegram and mail secrets reach the writer as one secret file; the
             # console writes it, the browser never reads it back.

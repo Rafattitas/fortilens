@@ -24,7 +24,7 @@ suite on Python 3.11 and 3.12. UTC works without an IANA database; one timezone 
 
 ## Isolated Docker acceptance
 
-The reproducible job uses unique project-owned volumes and loopback ports. It validates configuration using the actual pinned Promtool, Loki and Alloy, builds the nonroot 192 MiB worker, and starts the stack plus a synthetic trusted-CA HTTPS metadata fixture. It exercises the generated v0.1.0 upgrade candidate while preserving original dashboard and Grafana/API secrets.
+The reproducible job uses unique project-owned volumes and loopback ports. It validates configuration using the actual pinned Promtool, Loki and Alloy, builds the nonroot 512 MiB worker, and starts the stack plus a synthetic trusted-CA HTTPS metadata fixture. It exercises the generated v0.1.0 upgrade candidate while preserving original dashboard and Grafana/API secrets.
 
 Two RFC5424/TCP records travel through real Alloy → Loki → accounting. Independent expected totals are 1,300,000,000 upload bytes and 2,700,000,000 download bytes, split across VLAN 100 and 200. Today/week/month, device histories, replay idempotency, worker restart persistence, authenticated reporting endpoints and Prometheus scrape are checked. Missing SLA metrics must stay NO DATA; a synthetic destination-specific route lookup is tested separately.
 

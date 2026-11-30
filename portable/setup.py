@@ -564,7 +564,10 @@ def render(c, output, token, admin_password=None, inventory_report=None):
             "cap_drop": ["ALL"],
             "security_opt": ["no-new-privileges:true"],
             "cpus": "0.5",
-            "mem_limit": "192m",
+            # A busy site's database pages must fit in memory; at 192 MiB the
+            # writer fell behind reading them from disk. Earlier installations
+            # get this at their next Apply (management/compose_policy.py).
+            "mem_limit": "512m",
             "healthcheck": {
                 "test": [
                     "CMD",

@@ -24,7 +24,7 @@ SQLite uses one writer, WAL and full synchronous transactions. Idempotent ingest
 
 The worker reuses normalized interface discovery and exporter labels before scoped read-only API metadata. Exact VDOM/interface/parent/VLAN evidence is frozen per event. Later inventory cannot rewrite old mappings. A successful IPv4 route lookup applies to its stated destination, not every policy or per-flow SD-WAN decision.
 
-Bounds include query windows, adaptive paging, response/record/session budgets, ledger/summary retention, a database-size check and a constrained worker (192 MiB, 0.5 CPU, read-only root, dropped capabilities, separate data volume). These are initial small-installation defaults, not a capacity guarantee. Measure actual load and size accordingly.
+Bounds include query windows, adaptive paging, response/record/session budgets, ledger/summary retention, a database-size check and a constrained worker (512 MiB, 0.5 CPU, read-only root, dropped capabilities, separate data volume). These are initial small-installation defaults, not a capacity guarantee. Measure actual load and size accordingly.
 
 Grafana and reports default to loopback; syslog uses its configured address. Other services stay on the internal Compose network. FortiGate TLS verification is enabled with custom CA support. Secrets stay in local mounted files. The expected device-ID filter scopes records but does not authenticate a syslog sender.
 

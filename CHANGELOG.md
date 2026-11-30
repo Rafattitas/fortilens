@@ -4,13 +4,16 @@
 
 ### Upgrade
 
-- No configuration or dashboard migration. The accounting database gains a
+- No dashboard migration. The accounting database gains a
   `person_daily` table on first start; nothing existing is rewritten. Upgrade
   in place with `install.sh --upgrade`; it restarts the management service and
   rebuilds the accounting service and the console gateway.
 - Names appear only for records received after the upgrade, and only when the
   FortiGate learns sign-ins (FSSO, for example Active Directory polling). A
   FortiGate that sends no names shows an empty People page with a note.
+- The accounting service's memory limit is 512 MiB. An installation still at the
+  earlier 192 MiB gets it at the next Apply in the console, which recreates only
+  the accounting service for it; a limit you set yourself is kept.
 
 ### Usage by person
 
@@ -29,6 +32,10 @@
 
 ### Fixed
 
+- **Accounting memory.** On a busy site the ledger pages the writer looks up no
+  longer fit in 192 MiB, so it read them from disk again and again and spent
+  about a quarter of its time waiting. The limit is now 512 MiB; see
+  [accounting memory](docs/operations/CAPACITY.md#accounting-memory).
 - **Usage per line** on the Internet links page loads in the console and the
   report gateway. Both refused its route, so it worked only in the demo. A test
   now checks every route the report page calls.

@@ -1368,6 +1368,53 @@ class ManagementTests(unittest.TestCase):
         apply()
         self.assertNotIn("mem_limit", c.compose()["services"]["loki"])
 
+    def test_apply_raises_the_accounting_memory_limit_from_the_earlier_default(self):
+        c = self.existing()
+
+        def apply():
+            """Save, prepare and install; the services the plan traces to its changes."""
+            value = c.view()
+            c.save({"revision": value["revision"], "settings": value["settings"]})
+            review = c.prepare(c.state()["revision"])
+            affected = c.plan(review["plan_id"])[1]["affected_services"]
+            c.install_files(review["plan_id"])
+            c.complete(review["plan_id"])
+            return affected
+
+        def set_usage(change):
+            compose = c.compose()
+            change(compose["services"]["fortilens-usage"])
+            (c.root / "compose.yaml").write_text(yaml.safe_dump(compose, sort_keys=False))
+
+        apply()
+        self.assertEqual(c.compose()["services"]["fortilens-usage"]["mem_limit"], "512m")
+        # An installation from before the change still has the earlier default.
+        set_usage(lambda s: s.update(mem_limit="192m"))
+        # Only the accounting writer reads what changes, so only it is recreated.
+        self.assertEqual(apply(), ["fortilens-usage"])
+        self.assertEqual(c.compose()["services"]["fortilens-usage"]["mem_limit"], "512m")
+        self.assertEqual(apply(), [])
+        # A limit an operator chose is kept, larger or smaller.
+        for chosen in ("1g", "256m"):
+            set_usage(lambda s: s.update(mem_limit=chosen))
+            apply()
+            self.assertEqual(c.compose()["services"]["fortilens-usage"]["mem_limit"], chosen)
+        # So is a limit under deploy.resources, and no limit is added where there is none.
+        set_usage(
+            lambda s: s.update(
+                mem_limit="192m", deploy={"resources": {"limits": {"memory": "192m"}}}
+            )
+        )
+        apply()
+        self.assertEqual(c.compose()["services"]["fortilens-usage"]["mem_limit"], "192m")
+        # And one with a swap limit, which a raised memory limit could exceed.
+        set_usage(lambda s: (s.pop("deploy"), s.update(memswap_limit="192m")))
+        apply()
+        self.assertEqual(c.compose()["services"]["fortilens-usage"]["mem_limit"], "192m")
+        set_usage(lambda s: (s.pop("mem_limit"), s.pop("memswap_limit")))
+        apply()
+        self.assertNotIn("mem_limit", c.compose()["services"]["fortilens-usage"])
+
     def test_identity_and_retention_reductions_require_explicit_migration(self):
         c = self.existing()
         view = c.view()
