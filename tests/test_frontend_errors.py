@@ -135,23 +135,23 @@ process.stdin.on('end',()=>{
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "PASS")
 
-    def source(self, kind, extra=None):
+    def source(self, kind, extra=()):
         path = "management/static/app.js" if kind == "management" else "portable/reporting.html"
         text = (ROOT / path).read_text(encoding="utf-8")
         start = text.index("// Transport boundary:")
         end = text.index("// End transport boundary.", start)
         source = text[start:end]
-        if extra:
-            source += "\n" + function_source(text, extra)
+        for name in extra:
+            source += "\n" + function_source(text, name)
         return source
 
     def run_case(self, kind, scenario, **options):
         extra = (
-            "action"
+            ("action",)
             if scenario == "button"
-            else "loadReport"
+            else ("latest", "loadReport")
             if scenario == "report_cleanup"
-            else None
+            else ()
         )
         payload = {
             "kind": kind,

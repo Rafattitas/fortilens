@@ -1657,6 +1657,11 @@ html .login button {
 #people-section [hidden] {
   display: none !important;
 }
+/* A view waiting for its next reply keeps its rows, dimmed, until they are replaced. */
+.section[aria-busy='true']
+  :is(.stats, .notice, .apps-notes, .apps-chart, .apps-mix, .apps-legend, tbody) {
+  opacity: 0.6;
+}
 .apps-notes {
   margin: 12px 0;
   padding: 10px 10px;
@@ -2632,21 +2637,9 @@ function renderVlans(r) {
     $('vlan-body').append(tr);
   }
   $('vlan-empty').hidden = r.vlans.length > 0;
-  const current = $('vlan').value;
-  const known = new Set([...$('vlan').options].map(x => x.value));
-  const add = (key, text) => {
-    if (known.has(key)) return;
-    known.add(key);
-    const o = element('option', text);
-    o.value = key;
-    $('vlan').append(o);
-  };
-  for (const v of r.vlans) add(v.vlan.key, vlanName(v.vlan) + ' / ' + v.vlan.interface);
-  // Every VLAN the FortiGate reports is selectable, including ones with no received records.
+  vlanOptions(r.vlans.map(v => v.vlan));
   const configured = configuredVlans(),
     seen = new Set(r.vlans.map(v => v.vlan.key));
-  for (const v of configured) add(v.key, 'VLAN ' + v.vlan_id + ' / ' + v.interface);
-  $('vlan').value = current;
   const missing = configured.filter(v => !seen.has(v.key));
   $('vlan-missing').hidden = !missing.length;
   $('vlan-missing').textContent = missing.length
@@ -2660,6 +2653,23 @@ function renderVlans(r) {
         (missing.length ? ' ' : '') +
         '"VLAN not verified" rows are records received before FortiLens confirmed the interface mapping; they belong to the interface shown.');
 }
+// The VLAN filter: the segments given, and every VLAN the FortiGate reports, including ones
+// with no received records. Views without the device report fill it from the inventory.
+function vlanOptions(vlans) {
+  const select = $('vlan'),
+    current = select.value,
+    known = new Set([...select.options].map(x => x.value));
+  const add = (key, text) => {
+    if (known.has(key)) return;
+    known.add(key);
+    const o = element('option', text);
+    o.value = key;
+    select.append(o);
+  };
+  for (const v of vlans) add(v.key, vlanName(v) + ' / ' + v.interface);
+  for (const v of configuredVlans()) add(v.key, 'VLAN ' + v.vlan_id + ' / ' + v.interface);
+  select.value = current;
+}
 function configuredVlans() {
   if (state.inventory === undefined) {
     state.inventory = null;
@@ -2667,6 +2677,7 @@ function configuredVlans() {
       .then(d => {
         state.inventory = d.interfaces || [];
         if (state.report) renderVlans(state.report);
+        else vlanOptions([]);
       })
       .catch(() => {
         state.inventory = [];
@@ -2870,6 +2881,7 @@ async function loadReport(reuse = false) {
     return;
   }
   state.busy = true;
+  const newest = latest('reportSequence');
   $('refresh').disabled = true;
   $('refresh').textContent = 'Loading…';
   message('');
@@ -2879,7 +2891,7 @@ async function loadReport(reuse = false) {
     selection = params().toString();
     const cached = reuse ? await reuseReport(selection) : null;
     const r = cached || (await api('/api/report?' + selection));
-    if (!state.auth) return;
+    if (!state.auth || !newest()) return;
     let current;
     try {
       current = params().toString();
@@ -2898,10 +2910,9 @@ async function loadReport(reuse = false) {
     renderReportSummary(r);
     renderQuality(r);
     shareEvidence(r);
-    if (state.view === 'applications') loadApplications();
-    else if (state.view === 'websites') loadWebsites();
-    else if (state.view === 'people') loadPeople();
   } catch (e) {
+    // Dropped: a view with its own data took over the selection.
+    if (!newest()) return;
     /* The viewer already chose another period: this failure is stale. Keep that choice; finally sends it. */ if (
       state.pending &&
       selection !== undefined &&
@@ -2941,6 +2952,37 @@ async function loadReport(reuse = false) {
       loadReport();
     }
   }
+}
+// Period, VLAN and Refresh reload what the current view shows. Applications, Websites and
+// People read their own data and never wait on the device report.
+function loadSelection() {
+  if (!['applications', 'websites', 'people'].includes(state.view)) {
+    loadReport();
+    return;
+  }
+  // A device report, shown or on its way, is now for an older selection. Drop it; a view
+  // that shows it reads it again when opened.
+  invalidate('reportSequence');
+  state.report = null;
+  state.pending = false;
+  loadViewData();
+}
+function loadViewData() {
+  message('');
+  vlanOptions([]);
+  if (state.view === 'applications') loadApplications();
+  else if (state.view === 'websites') loadWebsites();
+  else if (state.view === 'people') loadPeople();
+}
+function markLoading(id, on) {
+  $(id).setAttribute('aria-busy', String(on));
+}
+// A view whose request failed: its rows are cleared by the caller, and no range is shown.
+// A view already left keeps its own state; it reads again when opened.
+function viewUnavailable(view, error) {
+  if (state.view !== view) return;
+  $('range-label').textContent = 'Report unavailable';
+  message(errorText(error));
 }
 function riskKind(risk) {
   return risk === 'critical' || risk === 'high' ? 'bad' : risk === 'elevated' ? 'warn' : '';
@@ -3451,35 +3493,33 @@ function clearWebsites() {
 }
 async function loadWebsites() {
   const current = latest('sitesSequence');
-  let q;
   try {
-    q = params();
-  } catch (e) {
-    message(errorText(e));
-    return;
-  }
-  q.delete('search');
-  const s = siteSelection();
-  if (s.site) q.set('site', s.site);
-  if (state.period === 'recent') {
-    state.sitesReport = null;
-    clearWebsites();
-    $('sites-empty').hidden = true;
-    $('sites-note').hidden = false;
-    $('sites-note').textContent =
-      'Website totals are kept per day. Choose Today or a longer period.';
-    return;
-  }
-  try {
+    const q = params(),
+      s = siteSelection();
+    q.delete('search');
+    if (s.site) q.set('site', s.site);
+    if (state.period === 'recent') {
+      state.sitesReport = null;
+      clearWebsites();
+      $('sites-empty').hidden = true;
+      $('sites-note').hidden = false;
+      $('sites-note').textContent =
+        'Website totals are kept per day. Choose Today or a longer period.';
+      return;
+    }
+    markLoading('sites-section', true);
     const r = await api('/api/websites?' + q);
     if (!current() || !state.auth) return;
+    vlanOptions(r.devices.flatMap(d => d.vlans || []));
     renderWebsites(r);
   } catch (e) {
     if (!current()) return;
     state.sitesReport = null;
     clearWebsites();
     $('sites-empty').hidden = false;
-    message(errorText(e));
+    viewUnavailable('websites', e);
+  } finally {
+    if (current()) markLoading('sites-section', false);
   }
 }
 function renderWebsites(r) {
@@ -3607,34 +3647,33 @@ function clearPeople() {
 }
 async function loadPeople() {
   const current = latest('peopleSequence');
-  let q;
   try {
-    q = params();
-  } catch (e) {
-    message(errorText(e));
-    return;
-  }
-  q.delete('search');
-  const s = peopleSelection();
-  if (s.person) q.set('person', s.person);
-  if (state.period === 'recent') {
-    state.peopleReport = null;
-    clearPeople();
-    $('people-empty').hidden = true;
-    $('people-note').hidden = false;
-    $('people-note').textContent = 'Person totals are kept per day. Choose Today or a longer period.';
-    return;
-  }
-  try {
+    const q = params(),
+      s = peopleSelection();
+    q.delete('search');
+    if (s.person) q.set('person', s.person);
+    if (state.period === 'recent') {
+      state.peopleReport = null;
+      clearPeople();
+      $('people-empty').hidden = true;
+      $('people-note').hidden = false;
+      $('people-note').textContent =
+        'Person totals are kept per day. Choose Today or a longer period.';
+      return;
+    }
+    markLoading('people-section', true);
     const r = await api('/api/people?' + q);
     if (!current() || !state.auth) return;
+    vlanOptions(r.devices.flatMap(d => d.vlans || []));
     renderPeople(r);
   } catch (e) {
     if (!current()) return;
     state.peopleReport = null;
     clearPeople();
     $('people-empty').hidden = false;
-    message(errorText(e));
+    viewUnavailable('people', e);
+  } finally {
+    if (current()) markLoading('people-section', false);
   }
 }
 function seenText(ns) {
@@ -3761,29 +3800,42 @@ function renderPeople(r) {
     $('people-devices').append(tr);
   }
 }
+function clearApplications() {
+  for (const id of [
+    'apps-body',
+    'categories-body',
+    'apps-chart',
+    'apps-stats',
+    'apps-mix',
+    'apps-legend',
+    'apps-notes'
+  ])
+    $(id).replaceChildren();
+  $('apps-notes').hidden = true;
+  $('apps-count').textContent = '';
+}
 async function loadApplications() {
   const current = latest('appsSequence');
   const s = appSelection();
-  let q;
   try {
-    q = params();
-  } catch (e) {
-    message(errorText(e));
-    return;
-  }
-  q.delete('search');
-  if (s.app !== undefined) q.set('app', s.app);
-  if (s.category !== undefined) q.set('category', s.category);
-  try {
+    const q = params();
+    q.delete('search');
+    if (s.app !== undefined) q.set('app', s.app);
+    if (s.category !== undefined) q.set('category', s.category);
+    markLoading('apps-section', true);
     const r = await api('/api/applications?' + q);
     if (!current() || !state.auth) return;
+    vlanOptions(r.devices.flatMap(d => d.vlans || []));
     renderApplications(r);
   } catch (e) {
     if (!current()) return;
-    for (const id of ['apps-body', 'categories-body', 'apps-chart', 'apps-stats'])
-      $(id).replaceChildren();
+    // The search and filters redraw the kept reply; after a failure there is none.
+    state.appsReport = null;
+    clearApplications();
     $('apps-empty').hidden = false;
-    message(errorText(e));
+    viewUnavailable('applications', e);
+  } finally {
+    if (current()) markLoading('apps-section', false);
   }
 }
 const appColors = [
@@ -4138,9 +4190,7 @@ function setView(view) {
     for (const id of ['stats', 'device-section', 'vlan-section', 'report-summary'])
       $(id).hidden = true;
   message('');
-  if (apps) loadApplications();
-  else if (sites) loadWebsites();
-  else if (people) loadPeople();
+  if (apps || sites || people) loadViewData();
   else if (view === 'live') {
   } else if (view === 'monitoring') {
     if (!$('monitoring-frame').hasAttribute('src')) loadMonitoring();
@@ -5550,7 +5600,7 @@ for (const button of document.querySelectorAll('[data-period]'))
     for (const b of document.querySelectorAll('[data-period]'))
       b.classList.toggle('selected', b === button);
     $('custom').hidden = state.period !== 'custom';
-    if (state.period !== 'custom') loadReport();
+    if (state.period !== 'custom') loadSelection();
   });
 for (const button of document.querySelectorAll('#wan-volume-period button'))
   button.addEventListener('click', () => {
@@ -5572,11 +5622,11 @@ for (const button of document.querySelectorAll('#wan-usage-window button'))
   });
 $('refresh').addEventListener('click', () => {
   state.page = 0;
-  loadReport();
+  loadSelection();
 });
 $('vlan').addEventListener('change', () => {
   state.page = 0;
-  loadReport();
+  loadSelection();
 });
 $('search').addEventListener('keydown', e => {
   if (e.key === 'Enter') {

@@ -133,6 +133,12 @@
   opened or the page is reloaded on it. It reloaded endlessly. The console
   now reloads at most once to load a view opened directly; if the page that
   comes back still has no frame for the view, it loads the view itself.
+- **Applications**, **Websites** and **People** read their own data when the
+  period, the VLAN or Refresh changes. They first waited for a full device
+  report, a year-long scan for "This year", and when that report failed the
+  previous period's rows stayed. Rows are now dimmed while the new reply
+  loads and cleared when it fails, and the VLAN filter lists the FortiGate's
+  VLANs when one of these pages is opened directly.
 
 ### Internal
 
