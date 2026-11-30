@@ -1745,17 +1745,22 @@ async function watchJob(id) {
     }
     state.jobTimer = setTimeout(() => watchJob(id).catch(e => notice(errorText(e), true)), 1200);
   } catch (error) {
-    state.jobUnknown = true;
-    state.jobPending = false;
-    updateDeploymentControls();
-    $('deployment').hidden = false;
-    $('deployment-title').textContent = 'Deployment status unavailable';
-    $('deployment-status').textContent = 'Unknown';
-    $('deployment-message').textContent =
-      errorText(error) +
-      ' Deployment may still be running. Refresh deployment status and review Health before repeating Apply or rollback.';
+    showDeploymentUnknown(error);
     notice(errorText(error), true);
   }
+}
+// The outcome is unknown: Apply and rollback stay locked, and the deployment
+// panel offers Refresh deployment status, which unlocks them once it is known.
+function showDeploymentUnknown(error) {
+  state.jobUnknown = true;
+  state.jobPending = false;
+  updateDeploymentControls();
+  $('deployment').hidden = false;
+  $('deployment-title').textContent = 'Deployment status unavailable';
+  $('deployment-status').textContent = 'Unknown';
+  $('deployment-message').textContent =
+    errorText(error) +
+    ' Deployment may still be running. Refresh deployment status and review Health before repeating Apply or rollback.';
 }
 async function beginDeployment(path, body) {
   if (state.jobPending || state.jobUnknown || jobActive(state.job))
@@ -1772,12 +1777,30 @@ async function beginDeployment(path, body) {
     await watchJob(job.job_id);
   } catch (error) {
     state.jobPending = false;
+    if (error.code === 'deployment_busy') {
+      // Another Apply or rollback runs, perhaps from another window: follow it.
+      const latest = (await loadSystem()) ? state.system?.latest_job : null;
+      if (latest) {
+        restoreLatestJob(latest);
+        throw safeError(
+          'Another Apply or rollback was already running, so this one was not started. Review the deployment status before trying again.',
+          'deployment_busy'
+        );
+      }
+    }
     if (
-      ['network', 'timeout', 'invalid_response', 'internal_error', 'operation_failed'].includes(
-        error.code
-      )
-    )
-      state.jobUnknown = true;
+      [
+        'network',
+        'timeout',
+        'invalid_response',
+        'internal_error',
+        'operation_failed',
+        'deployment_busy'
+      ].includes(error.code)
+    ) {
+      $('deployment-events').replaceChildren();
+      showDeploymentUnknown(error);
+    }
     updateDeploymentControls();
     throw error;
   }
@@ -2231,10 +2254,14 @@ $('deployment-refresh').addEventListener('click', () =>
   action($('deployment-refresh'), async () => {
     if (!(await loadSystem())) return;
     const latest = state.system?.latest_job;
-    if (latest) {
-      state.jobUnknown = false;
-      restoreLatestJob(latest);
-    } else notice('No deployment history was returned. Review Health before retrying.', true);
+    state.jobUnknown = false;
+    if (latest) restoreLatestJob(latest);
+    else {
+      // The helper recorded no Apply or rollback, so none is running.
+      $('deployment').hidden = true;
+      updateDeploymentControls();
+      notice('No deployment history was returned. Review Health before retrying.', true);
+    }
   })
 );
 $('history-lookup-form').addEventListener('submit', e => {

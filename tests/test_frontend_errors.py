@@ -333,6 +333,106 @@ class ReportRequestOrderTests(unittest.TestCase):
         self.run_scenario("live_pause")
 
 
+# Settings after an Apply or rollback whose outcome is unknown. Elements and
+# requests are stubs.
+RECOVERY_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
+process.stdin.on('end',async()=>{
+ const config=JSON.parse(input);
+ const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{id,hidden:true,textContent:'',replaceChildren(){this.textContent=''}});return nodes.get(id)};
+ const restored=[];let failure=null,system=true,latest=null;
+ const context={
+  $:node,
+  state:{job:null,jobPending:false,jobUnknown:false,system:null},
+  api:async()=>{throw failure},
+  loadSystem:async()=>{if(system)context.state.system={latest_job:latest};return system},
+  restoreLatestJob(job){restored.push(job.job_id);context.state.job=job},
+  watchJob:async()=>{},updateDeploymentControls(){}
+ };
+ vm.createContext(context);vm.runInContext(config.source,context);
+ const caught=async run=>{try{await run();return null}catch(error){return error}};
+ const begin=()=>caught(()=>context.beginDeployment('/api/configuration/apply',{revision:1}));
+ try{
+  if(config.scenario==='unknown_outcome'){
+   failure=context.safeError('The service response timed out.','timeout');
+   const error=await begin();
+   assert.equal(error.code,'timeout');assert.equal(context.state.jobUnknown,true);
+   assert.equal(node('deployment').hidden,false);assert.equal(node('deployment-status').textContent,'Unknown');
+   assert.match(node('deployment-message').textContent,/Refresh deployment status/);
+   // Locked until the status is refreshed: a second Apply is not sent.
+   failure=null;
+   assert.match(context.errorText(await begin()),/Refresh deployment status/);
+  }else if(config.scenario==='busy'){
+   failure=context.safeError('A deployment is already running.','deployment_busy');
+   latest={job_id:'b'.repeat(32),status:'running',events:[]};
+   let error=await begin();
+   assert.equal(error.code,'deployment_busy');assert.match(context.errorText(error),/was not started/);
+   assert.deepEqual(restored,[latest.job_id]);assert.equal(context.state.jobUnknown,false);
+   // When the running operation cannot be read, its outcome is unknown instead.
+   context.state.job=null;system=false;
+   error=await begin();
+   assert.equal(error.code,'deployment_busy');assert.equal(restored.length,1);
+   assert.equal(context.state.jobUnknown,true);assert.equal(node('deployment').hidden,false);
+  }else throw Error('unknown scenario');
+  process.stdout.write('PASS');
+ }catch(error){process.stderr.write(error.stack);process.exitCode=1}
+});
+"""
+
+
+@unittest.skipUnless(NODE, "Settings recovery tests require development-only Node.js.")
+class SettingsRecoveryTests(unittest.TestCase):
+    """Settings stay usable after an unknown outcome."""
+
+    FUNCTIONS = (
+        "safeError",
+        "errorText",
+        "jobActive",
+        "showDeploymentUnknown",
+        "beginDeployment",
+    )
+
+    def run_scenario(self, scenario):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        source = "\n".join(function_source(text, name) for name in self.FUNCTIONS)
+        result = subprocess.run(
+            [NODE, "-e", RECOVERY_HARNESS],
+            input=json.dumps({"scenario": scenario, "source": source}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "PASS")
+
+    def test_an_unknown_outcome_offers_the_status_refresh(self):
+        self.run_scenario("unknown_outcome")
+
+    def test_a_busy_deployment_is_followed_not_only_reported(self):
+        self.run_scenario("busy")
+
+
+class SettingsFormTests(unittest.TestCase):
+    def test_a_failed_status_read_offers_a_refresh_that_unlocks_settings(self):
+        script = compact((ROOT / "management/static/app.js").read_text(encoding="utf-8"))
+        # A failed status read shows the panel with Refresh deployment status.
+        self.assertIn(
+            "}catch(error){showDeploymentUnknown(error);notice(errorText(error),true);}", script
+        )
+        # Refreshing unlocks Settings also when no operation was recorded.
+        self.assertIn("state.jobUnknown=false;if(latest)restoreLatestJob(latest);else{", script)
+
+    def test_the_recovery_functions_can_be_extracted(self):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        for name in SettingsRecoveryTests.FUNCTIONS:
+            with self.subTest(function=name):
+                source = function_source(text, name)
+                self.assertTrue(source.rstrip().endswith("}"))
+                self.assertEqual(source.count("function " + name + "("), 1)
+
+
 class LogEvidenceTests(unittest.TestCase):
     """An old last log is a backlog when processing trails, not a delivery stop."""
 

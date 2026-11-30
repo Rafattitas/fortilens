@@ -48,6 +48,10 @@
   was entered for, also by Test Connection, interface discovery, Check the
   draft and test messages. After a rollback a draft could name another server
   than the restored secret's, and these sent the secret there.
+- An Apply or rollback whose answer did not arrive shows **Deployment status
+  unavailable** with **Refresh deployment status**. Before, Save, Test
+  Connection, Discover and Apply stayed disabled until the page was reloaded.
+  Applying while another Apply or rollback runs now follows that one.
 - Sign-in counts only rejected attempts toward its limit of 10 a minute per
   address. Successful ones counted too, so behind a local proxy, where every
   browser has the same address, signing in often could lock everyone out for a
