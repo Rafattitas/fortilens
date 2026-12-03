@@ -239,13 +239,20 @@ class WebsiteTests(unittest.TestCase):
         self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 1)
         # A DELETE that calls a function needs a statement journal of every page
         # it changes, which outgrew the container's 16 MiB /tmp on a busy site.
+        # Links are deleted a page of row ids at a time or, when the prune
+        # empties a session in steps, by the session: the table's key.
         deletes = [
             s for s in statements if s.lstrip().upper().startswith("DELETE FROM SESSION_SITE")
         ]
-        self.assertEqual(len(deletes), 3)
+        pages = [s for s in deletes if "rowid IN (" in s]
+        self.assertEqual(len(deletes), 7 if self.storage == "compact" else 3)
+        self.assertEqual(len(pages), 0 if self.storage == "compact" else 3)
         for statement in deletes:
             self.assertNotIn("fortilens_session_key", statement)
-            self.assertLessEqual(len(statement.split("IN (", 1)[1].split(",")), 3)
+            if statement in pages:
+                self.assertLessEqual(len(statement.split("IN (", 1)[1].split(",")), 3)
+            else:
+                self.assertIn("WHERE session=", statement)
 
 
 class CompactWebsiteTests(WebsiteTests):

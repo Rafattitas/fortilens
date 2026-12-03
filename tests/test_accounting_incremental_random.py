@@ -16,6 +16,11 @@ FortiGate time with a changing offset, pruning, reopening, injected failures,
 commits by another connection and writes on the store's own connection that
 ``PRAGMA data_version`` cannot see.
 
+Two seeds in three prune as the service does: one ``Store.prune_step`` of a few
+rows after each batch until the pass is done, in both stores. After every step
+no session the step changed may keep a footprint. ``tests/test_accounting_prune``
+checks the steps themselves against the earlier single-transaction prune.
+
 ``FORTILENS_TAIL_SEEDS=N`` runs N seeds instead of the default 25. A failure
 names only the seed, the step, the table and short hashes, never stored rows.
 All devices, addresses, names and sites are synthetic.
@@ -573,6 +578,10 @@ def scenario(seed):
         reopen = {"expected_devid": "FG-FIXTURE"}
     elif zone == "UTC" and seed % 8 == 4:
         reopen = {"accounting_timezone": "fortigate"}
+    if seed % 3 != 2:
+        # Prunes run as the service runs them: a step, then a batch, until done.
+        # Small pages make each phase stop and continue in the middle.
+        limits.update(PRUNE_PAGE=2 + seed % 3, SITE_LINK_PAGE=2)
     options = {
         "zone": zone,
         "storages": ("compact", "legacy") if seed % 3 == 2 else ("compact",),
@@ -580,6 +589,7 @@ def scenario(seed):
         "limits": limits,
         # A forward-only contract change made when the stores are reopened.
         "reopen": reopen,
+        "prune_rows": None if seed % 3 == 2 else 1 + seed % 5,
     }
     traffic = Traffic(rng, zone)
     insert_at = rng.randint(15, 45) if seed % 5 == 0 else None
@@ -624,7 +634,7 @@ def scenario(seed):
 class Pair:
     """A reference store, always deriving in full, and a candidate using the tail path."""
 
-    def __init__(self, test, folder, *, storage="compact", config=None, tail=1):
+    def __init__(self, test, folder, *, storage="compact", config=None, tail=1, prune_rows=None):
         self.test, self.storage, self.tail = test, storage, tail
         self.config = {**CONFIG, "accounting_websites": True, **(config or {})}
         self.paths = [Path(folder) / "reference.sqlite", Path(folder) / "candidate.sqlite"]
@@ -632,6 +642,10 @@ class Pair:
         self.derive = {"tail": 0, "full": 0, "footprints_built": 0, "fallback": Counter()}
         self.writes = 0
         self.changed_elsewhere = False
+        # Prune in steps of this many rows, one after each batch; None: at once.
+        self.prune_rows = prune_rows
+        self.pruning = False
+        self.prune_steps = 0
 
     @property
     def ref(self):
@@ -684,6 +698,8 @@ class Pair:
             self.test.fail("%s: ingest() results differ in %s" % (where, ", ".join(keys)))
         self.note(where)
         self.compare(where)
+        if self.pruning:
+            self.prune_step(where + " then a prune step")
         return actual
 
     def note(self, where):
@@ -708,13 +724,38 @@ class Pair:
         self.derive["fallback"].update(candidate["fallback"])
 
     def prune(self, now, days, where):
-        pruned = set(self.cand.ledger.sessions_before(now - days * DAY))
+        """Prune both stores: at once, or a pass the batches that follow continue."""
+        if self.prune_rows is None:
+            before = session_rows(self.cand)
+            for store, tail in ((self.ref, None), (self.cand, self.tail)):
+                with tail_setting(tail):
+                    store.prune(now, ledger_days=days)
+            self.check_footprints(before, where)
+            self.compare(where)
+            return
+        while self.pruning:
+            self.prune_step(where + " finishing the pass before")
+        self.prune_step(where, now, days)
+
+    def prune_step(self, where, now=0, days=1):
+        """One prune step in each store; arguments only matter when a pass starts."""
+        before = session_rows(self.cand)
+        done = []
         for store, tail in ((self.ref, None), (self.cand, self.tail)):
             with tail_setting(tail):
-                store.prune(now, ledger_days=days)
-        kept = pruned & set(self.cand._footprints or ())
-        self.test.assertFalse(kept, where + ": a pruned session kept its footprint")
+                done.append(store.prune_step(now, ledger_days=days, rows=self.prune_rows))
+        self.test.assertEqual(done[0], done[1], where)
+        self.pruning = not done[0]
+        self.prune_steps += 1
+        self.check_footprints(before, where)
         self.compare(where)
+
+    def check_footprints(self, before, where):
+        """No session the prune changed may keep a footprint; one it left as it was may."""
+        after = session_rows(self.cand)
+        changed = {s for s in set(before) | set(after) if before.get(s) != after.get(s)}
+        kept = changed & set(self.cand._footprints or ())
+        self.test.assertFalse(kept, where + ": a pruned session kept its footprint")
 
     def reopen(self, where, changes=None):
         for store in self.stores:
@@ -783,19 +824,54 @@ def perform(pair, step, options, where):
 def run_seed(test, seed, storage, options, steps):
     with tempfile.TemporaryDirectory() as folder, module_limits(options["limits"]):
         config = {"accounting_timezone": options["zone"]}
-        pair = Pair(test, folder, storage=storage, config=config, tail=options["tail"])
+        pair = Pair(
+            test,
+            folder,
+            storage=storage,
+            config=config,
+            tail=options["tail"],
+            prune_rows=options["prune_rows"],
+        )
         try:
-            for number, step in enumerate(steps, 1):
+            for number, step in enumerate(steps + [("finish",)], 1):
                 where = "seed %d %s step %d %s" % (seed, storage, number, step[0])
                 try:
-                    perform(pair, step, options, where)
+                    if step[0] == "finish":
+                        while pair.pruning:
+                            pair.prune_step(where)
+                    else:
+                        perform(pair, step, options, where)
                 except AssertionError:
                     raise
                 except Exception as error:
                     raise AssertionError("%s: %s" % (where, type(error).__name__)) from error
-            return pair.derive
+            return {**pair.derive, "prune_steps": pair.prune_steps}
         finally:
             pair.close()
+
+
+def session_rows(store):
+    """Per session, a digest of its ledger events and facts."""
+    if store.storage_format == "compact":
+        queries = (
+            "SELECT session,uid,stamp,details FROM compact_events",
+            "SELECT e.session,e.uid,f.classification,f.details FROM compact_facts f "
+            "JOIN compact_events e ON e.id=f.event_id",
+        )
+    else:
+        queries = (
+            "SELECT session,'event',uid,payload FROM events",
+            "SELECT session,'fact',uid,payload FROM facts",
+        )
+    rows = {}
+    for kind, query in enumerate(queries):
+        for row in store.db.execute(query):
+            values = [value.hex() if isinstance(value, bytes) else value for value in row]
+            rows.setdefault(values[0], []).append(repr((kind, *values[1:])))
+    return {
+        session: hashlib.sha256("\n".join(sorted(found)).encode()).hexdigest()
+        for session, found in rows.items()
+    }
 
 
 def connection(sessionid, start, count, *, interval=138, mac="02:00:00:00:00:01", **labels):
@@ -862,6 +938,7 @@ class RandomizedEquivalenceTests(unittest.TestCase):
                     derive = run_seed(self, seed, storage, options, steps)
                     totals.update({name: derive[name] for name in ("tail", "full")})
                     totals["footprints_built"] += derive["footprints_built"]
+                    totals["prune_steps"] += derive["prune_steps"]
                     reasons.update(derive["fallback"])
         if os.environ.get("FORTILENS_TAIL_REPORT"):
             print("\ntail path: %s; fallbacks: %s" % (dict(totals), dict(reasons)), file=sys.stderr)
@@ -869,6 +946,7 @@ class RandomizedEquivalenceTests(unittest.TestCase):
             return
         self.assertGreater(totals["tail"], 0)
         self.assertGreater(totals["footprints_built"], 0)
+        self.assertGreater(totals["prune_steps"], 0)
         missing = [reason for reason in REASONS if not reasons[reason]]
         self.assertEqual(missing, [], "fallback reasons never taken")
 

@@ -425,9 +425,23 @@ class LegacyLedger:
         ]
 
     def delete_events_before(self, session, floor, keep_uid=""):
-        self.db.execute(
+        return self.db.execute(
             "DELETE FROM events WHERE session=? AND stamp<? AND uid!=?", (session, floor, keep_uid)
+        ).rowcount
+
+    def delete_session_facts_before(self, session, floor):
+        return self.db.execute(
+            "DELETE FROM facts WHERE session=? AND stamp<?", (session, floor)
+        ).rowcount
+
+    def has_session_events(self, session):
+        return (
+            self.db.execute("SELECT 1 FROM events WHERE session=? LIMIT 1", (session,)).fetchone()
+            is not None
         )
+
+    # Without an index on event times, this ledger prunes a whole pass at once.
+    prune_in_steps = False
 
     def has_events_sql(self, column):
         """SQL that holds while the session named by a text `column` has events."""
@@ -735,7 +749,81 @@ class CompactLedger:
             self._event_cache.clear()
         where = "session=? AND stamp<?" + (" AND uid!=?" if keep_uid else "")
         params = (_hash(session), floor, _hash(keep_uid)) if keep_uid else (_hash(session), floor)
-        self.db.execute("DELETE FROM compact_events WHERE " + where, params)
+        return self.db.execute("DELETE FROM compact_events WHERE " + where, params).rowcount
+
+    def delete_session_facts_before(self, session, floor):
+        """Delete the facts of the session's events before `floor`; how many."""
+        self._fresh_session = None
+        self._last_fact_count = None
+        return self.db.execute(
+            "DELETE FROM compact_facts WHERE event_id IN"
+            " (SELECT id FROM compact_events WHERE session=? AND stamp<?)",
+            (_hash(session), floor),
+        ).rowcount
+
+    def has_session_events(self, session):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM compact_events WHERE session=? LIMIT 1", (_hash(session),)
+            ).fetchone()
+            is not None
+        )
+
+    # Pruning in steps (Store.prune_step). Each read starts after a (stamp, id)
+    # position, so a step that stopped there continues without reading again.
+    prune_in_steps = True
+
+    def events_to_prune(self, after, floor, limit):
+        """(stamp, id, session) of the events after `after` and before `floor`, in order."""
+        low, ident = after
+        return [
+            (row[0], row[1], row[2].hex())
+            for row in self.db.execute(
+                "SELECT stamp,id,session FROM compact_events WHERE stamp>=? AND stamp<?"
+                " AND (stamp>? OR id>?) ORDER BY stamp,id LIMIT ?",
+                (low, floor, low, ident, limit),
+            )
+        ]
+
+    def prune_anchor_facts(self, after, floor, limit):
+        """Delete the facts of a page of events after `after` and before `floor`.
+
+        Returns (stamp, id, session) per event read; session is None where the
+        event had no fact.
+        """
+        self._fresh_session = None
+        self._last_fact_count = None
+        low, ident = after
+        rows = self.db.execute(
+            "SELECT e.stamp,e.id,e.session,f.id FROM compact_events e"
+            " LEFT JOIN compact_facts f ON f.event_id=e.id"
+            " WHERE e.stamp>=? AND e.stamp<? AND (e.stamp>? OR e.id>?)"
+            " ORDER BY e.stamp,e.id LIMIT ?",
+            (low, floor, low, ident, limit),
+        ).fetchall()
+        facts = [row[3] for row in rows if row[3] is not None]
+        if facts:
+            self.db.execute(
+                "DELETE FROM compact_facts WHERE id IN (" + ",".join("?" * len(facts)) + ")",
+                facts,
+            )
+        return [(row[0], row[1], row[2].hex() if row[3] is not None else None) for row in rows]
+
+    def delete_deliveries_page(self, floor, limit):
+        """Delete at most `limit` deliveries before `floor`, oldest first; how many."""
+        return self.db.execute(
+            "DELETE FROM compact_deliveries WHERE rowid IN"
+            " (SELECT rowid FROM compact_deliveries WHERE stamp<? ORDER BY stamp LIMIT ?)",
+            (floor, limit),
+        ).rowcount
+
+    def delete_skipped_page(self, floor, limit):
+        """Delete at most `limit` skipped records before `floor`, oldest first; how many."""
+        return self.db.execute(
+            "DELETE FROM compact_skipped WHERE uid IN"
+            " (SELECT uid FROM compact_skipped WHERE stamp<? ORDER BY stamp LIMIT ?)",
+            (floor, limit),
+        ).rowcount
 
     def has_events_sql(self, column):
         """SQL that holds while the session named by a text `column` has events."""

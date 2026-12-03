@@ -196,7 +196,7 @@ class ServiceErrorTests(unittest.TestCase):
         moment = [10**9]
         attempts = []
 
-        def slow_failure(*args):
+        def slow_failure(*args, **kwargs):
             # On the busy site an attempt ran for 16 minutes before it rolled back.
             attempts.append(moment[0])
             moment[0] += 960
@@ -206,7 +206,7 @@ class ServiceErrorTests(unittest.TestCase):
             moment[0] += 60
             return True
 
-        store.prune.side_effect = slow_failure
+        store.prune_step.side_effect = slow_failure
         engine = usage.Engine(store)
         engine.stop = Iterations(12)
         engine.poll = Mock(side_effect=batch)
@@ -222,6 +222,93 @@ class ServiceErrorTests(unittest.TestCase):
         self.assertEqual(engine.poll.call_count, 12)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[1] - (attempts[0] + 960), usage.PRUNE_RETRY_SECONDS)
+        self.assertFalse(engine.prune_pending)
+
+    def test_a_prune_pass_runs_a_step_then_a_batch_until_it_is_done(self):
+        store = Mock(config=CONFIG, inventory={"interfaces": [{"name": "port1"}]})
+        store.db = MagicMock()
+        store.state.side_effect = lambda key, *default: 1 if key == "checkpoint_ns" else None
+        moment, order = [10**9], []
+
+        def step(*args, **kwargs):
+            order.append("step")
+            moment[0] += 7
+            # The fourth step of each pass finishes it.
+            return order.count("step") % 4 == 0
+
+        def batch(now):
+            order.append("batch")
+            moment[0] += 2
+            engine.last_poll_ok = True
+            return True
+
+        store.prune_step.side_effect = step
+        engine = usage.Engine(store)
+        engine.stop = Iterations(6)
+        waits = []
+        engine.stop.wait = lambda seconds: (waits.append(seconds), Iterations.wait(engine.stop, 0))
+        engine.poll = Mock(side_effect=batch)
+        engine.refresh_inventory = Mock()
+        engine.reconcile_late = Mock(return_value=0)
+        engine.wan = Mock(return_value={})
+        clock = Mock()
+        clock.time.side_effect = lambda: moment[0]
+        with patch.object(usage, "time", clock):
+            engine.run()
+        self.assertEqual(order, ["step", "batch"] * 4 + ["batch"] * 2)
+        self.assertEqual(store.prune_step.call_args.kwargs, {"seconds": usage.PRUNE_STEP_SECONDS})
+        # No wait between the steps of a pass; the usual poll interval after it.
+        self.assertEqual(waits, [0.05, 0.05, 0.05, 30, 30, 30])
+        store.reclaim_space.assert_called_once()
+        self.assertFalse(engine.prune_pending)
+        # Each step's own time; the batches between them are not counted.
+        self.assertEqual(engine.prune_seconds, 4 * 7)
+        self.assertEqual(engine.prune_longest_step_seconds, 7)
+
+    def test_a_pass_whose_step_failed_stays_pending_and_continues_later(self):
+        store = Mock(config=CONFIG, inventory={"interfaces": [{"name": "port1"}]})
+        store.db = MagicMock()
+        store.state.side_effect = lambda key, *default: 1 if key == "checkpoint_ns" else None
+        moment, seen = [10**9], []
+        outcomes = iter([False, sqlite3.OperationalError("database or disk is full"), False, True])
+
+        def step(*args, **kwargs):
+            outcome = next(outcomes)
+            moment[0] += 7
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def batch(now):
+            seen.append(engine.prune_pending)
+            moment[0] += 2
+            engine.last_poll_ok = True
+            return True
+
+        def wait(seconds):
+            moment[0] += seconds
+            return Iterations.wait(engine.stop, 0)
+
+        store.prune_step.side_effect = step
+        engine = usage.Engine(store)
+        engine.stop = Iterations(24)
+        engine.stop.wait = wait
+        engine.poll = Mock(side_effect=batch)
+        engine.refresh_inventory = Mock()
+        engine.reconcile_late = Mock(return_value=0)
+        engine.wan = Mock(return_value={})
+        clock = Mock()
+        clock.time.side_effect = lambda: moment[0]
+        with patch.object(usage, "time", clock), self.assertLogs(usage.LOGGER, level="WARNING"):
+            engine.run()
+        # The pass stays pending through the retry wait, with batches at the
+        # usual interval, then continues and finishes.
+        self.assertEqual(store.prune_step.call_count, 4)
+        self.assertEqual(seen[:21], [True] * 21)
+        self.assertEqual(seen[21:], [False] * 3)
+        self.assertFalse(engine.prune_pending)
+        # The three steps that committed, the failed one not included.
+        self.assertEqual(engine.prune_seconds, 3 * 7)
 
     def test_public_template_and_authenticated_storage_errors_are_safe_http_errors(self):
         engine = self.engine()

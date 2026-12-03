@@ -25,6 +25,13 @@ then advances by the window (--window-seconds 120, --overlap-seconds 30). With
 service does hourly, and --reopen-every N closes and reopens both stores.
 --old-set/--new-set NAME=PYTHON_LITERAL change one engine's module setting.
 
+An engine with Store.prune_step prunes a pass in steps of PRUNE_STEP_ROWS rows,
+all at once unless --prune-between: then a prune takes one step, and one more
+follows each later batch until the pass is done, as the service runs them. An
+engine without prune_step prunes at once, so compare two engines that both have
+it there; --new-set PRUNE_STEP_ROWS=37 alone checks small steps against the
+single-transaction prune of an older engine.
+
 Every table is also compared after every --check-every batches (default 1; 0
 compares only at the end), because deriving a session again in full later can
 repair a wrong fact an earlier batch wrote.
@@ -281,6 +288,15 @@ def feed(module, folder, inventory, args, setup, batches):
     store = opened()
     results, checks, spent, count, number = [], [], 0.0, 0, 0
     derive = {}
+    # A pass under way between batches (--prune-between), and the steps taken.
+    pruning, steps = False, 0
+    days = (args.ledger_days, args.summary_days)
+
+    def step(now=0):
+        nonlocal steps
+        steps += 1
+        return not store.prune_step(now, *days)
+
     try:
         for batch in setup():
             # Pre-aged history: fed first, untimed.
@@ -294,9 +310,19 @@ def feed(module, folder, inventory, args, setup, batches):
             done = getattr(store, "last_derive", None) or {}
             add_counts(derive, {k: v for k, v in done.items() if k in DERIVE_COUNTS})
             count, number = count + len(batch), number + 1
+            if pruning:
+                started = time.perf_counter()
+                pruning = step()
+                spent += time.perf_counter() - started
+                appends.cool(pruned=True)
             if args.prune_every and number % args.prune_every == 0:
                 started = time.perf_counter()
-                store.prune(int(checkpoint), args.ledger_days, args.summary_days)
+                if args.prune_between and hasattr(store, "prune_step"):
+                    while pruning:
+                        pruning = step()
+                    pruning = step(int(checkpoint))
+                else:
+                    store.prune(int(checkpoint), *days)
                 spent += time.perf_counter() - started
                 appends.cool(pruned=True)
             if args.reopen_every and number % args.reopen_every == 0:
@@ -307,9 +333,14 @@ def feed(module, folder, inventory, args, setup, batches):
                 # Untimed. A later full derivation can repair an earlier wrong
                 # fact, so the end state alone would not show it.
                 checks.append(short_hash(json.dumps(snapshot(store, ()), sort_keys=True)))
+        while pruning:
+            # The last pass ends before the final comparison.
+            pruning = step()
         found = {**coverage(store), "derivations": appends.counts}
         if derive:
             found["derive"] = derive
+        if steps:
+            found["prune_steps"] = steps
         return snapshot(store, results), count, number, spent, found, checks
     finally:
         store.close()
@@ -350,6 +381,11 @@ def main():
         default=0,
         metavar="N",
         help="Prune after every N batches, with the batch's checkpoint as now",
+    )
+    parser.add_argument(
+        "--prune-between",
+        action="store_true",
+        help="Prune in steps, one after each batch, where the engine has Store.prune_step",
     )
     parser.add_argument("--ledger-days", type=int, default=3, help="Ledger days kept by prune")
     parser.add_argument("--summary-days", type=int, default=400, help="Summary days kept by prune")

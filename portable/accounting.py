@@ -167,6 +167,15 @@ UINT64 = 2**64 - 1
 NS = 1000000000
 # Free pages kept for reuse before space goes back to the filesystem.
 RECLAIM_RESERVE_BYTES = 256 * 1024**2
+# Pruning runs in steps (Store.prune_step), each in its own transaction, so the
+# service stores batches between them. A step stops after about this many rows,
+# or earlier at the time limit its caller gives.
+PRUNE_STEP_ROWS = 20000
+# Rows a prune step reads or deletes per statement.
+PRUNE_PAGE = 512
+PRUNE_PHASES = ("sessions", "links", "anchors", "deliveries", "skipped", "summary")
+# Summary tables a prune pass trims, in this order; site_daily keeps at most SITE_DAYS.
+SUMMARY_TABLES = ("daily", "app_daily", "person_daily", "site_daily", "quality")
 # A session with more retained events derives only its newest ones again.
 SESSION_EVENTS_LIMIT = 10000
 LONG_SESSION_FLAG = "long_session_partly_recomputed"
@@ -2023,6 +2032,28 @@ class StoreReports:
         }
 
 
+class _PruneBudget:
+    """What one prune step may still do: a number of rows and, when given, seconds.
+
+    It is never spent before the first piece of work, so every step makes
+    progress however little time it is given.
+    """
+
+    def __init__(self, rows, seconds):
+        self.left, self.used, self.started = rows, 0, False
+        self.deadline = None if seconds is None else time.monotonic() + seconds
+
+    def use(self, rows):
+        self.started = True
+        self.left -= rows
+        self.used += rows
+
+    def spent(self):
+        return self.started and (
+            self.left <= 0 or (self.deadline is not None and time.monotonic() >= self.deadline)
+        )
+
+
 class Store(StoreReports):
     def __init__(self, path, config, inventory=None, *, storage_format=None):
         if config["accounting_timezone"] == "browser":
@@ -2251,6 +2282,10 @@ class Store(StoreReports):
     _zone_seen = None
     # How the last ingest derived its sessions; written to the service's last_batch.
     last_derive = None
+    # The floor, steps and rows of the last prune pass this process finished.
+    last_prune = None
+    # ((start, floor), sessions) of the pass under way that kept an anchor.
+    _prune_anchored = None
     _ROW_KEYS = {
         "daily": ("day", "device", "vlan"),
         "app_daily": ("day", "device", "vlan", "app", "category"),
@@ -3178,67 +3213,305 @@ class Store(StoreReports):
         )
 
     def prune(self, now, ledger_days=3, summary_days=400):
+        """Remove what is older than the retention at `now`, in as many steps as it takes.
+
+        A pass left unfinished, by a restart or by the service between its
+        steps, completes first. The database is then as one prune of
+        everything in a single transaction would leave it.
+        """
+        while self.state("prune_pass") is not None:
+            self.prune_step(now, ledger_days, summary_days)
+        while not self.prune_step(now, ledger_days, summary_days):
+            pass
+
+    def prune_step(self, now, ledger_days=3, summary_days=400, *, rows=None, seconds=None):
+        """Run one step of a prune pass in its own transaction; True when no pass is left.
+
+        A pass removes what left the retention at the `now` it started with:
+        ledger records older than its floor, `now` minus `ledger_days`, and
+        summary rows older than `summary_days`. Its first step raises
+        ledger_floor_ns to the floor, so from then on reports refuse ranges
+        before it and late records before it are not ingested, as after a whole
+        prune. Each step deletes about `rows` rows (PRUNE_STEP_ROWS), or what
+        it can in `seconds`, and stores where it stopped with them, so a pass
+        an interrupted process left continues where it stopped. While a pass is
+        under way, a call continues it whatever its arguments.
+        """
         if not 1 <= ledger_days <= 365 or not ledger_days <= summary_days <= 3650:
             raise ValueError(
                 "Ledger retention must cover at least one day; summary retention must cover the ledger"
             )
-        floor = timestamp_ns(now) - ledger_days * 86400 * NS
-        with self.db, self.ledger.write_unit():
-            sessions = self.ledger.sessions_before(floor)
-            for session in sessions:
-                # Pruning rewrites this session's events and facts; its next
-                # batch derives it in full again. Dropping is safe on rollback too.
-                if self._footprints:
+        limit = PRUNE_STEP_ROWS if rows is None else rows
+        if limit < 1 or (seconds is not None and seconds <= 0):
+            raise ValueError("A prune step must be allowed some work")
+        budget = _PruneBudget(limit, seconds)
+        try:
+            with self.db, self.ledger.write_unit():
+                work = self.state("prune_pass")
+                if work is None:
+                    work = self._start_prune(now, ledger_days, summary_days)
+                if self.ledger.prune_in_steps:
+                    finished = self._prune_phases(work, budget)
+                else:
+                    self._prune_at_once(work, budget)
+                    finished = True
+                work["steps"] += 1
+                work["rows"] += budget.used
+                if not finished:
+                    self.set_state("prune_pass", work)
+                    return False
+                self.db.execute("DELETE FROM state WHERE key='prune_pass'")
+        except BaseException:
+            # Rolled back: the sessions it anchored are not pruned after all.
+            self._prune_anchored = None
+            raise
+        self._prune_anchored = None
+        self.last_prune = {key: work[key] for key in ("floor", "steps", "rows")}
+        return True
+
+    def _start_prune(self, now, ledger_days, summary_days):
+        """A new prune pass, after raising the ledger floor to where it prunes."""
+        stamp = timestamp_ns(now)
+        floor = stamp - ledger_days * 86400 * NS
+        start = self.state("ledger_floor_ns", 0) or 0
+        zone = self.zone()
+
+        def day(ns):
+            return datetime.fromtimestamp(ns // NS, zone).date().isoformat()
+
+        self.set_state("ledger_floor_ns", max(floor, start))
+        return {
+            "floor": floor,
+            # Where earlier passes stopped: every record before it is an anchor
+            # one of them kept, since records before the floor are not ingested.
+            "start": start,
+            "summary_cutoff": day(stamp - summary_days * 86400 * NS),
+            "site_cutoff": day(stamp - min(SITE_DAYS, summary_days) * 86400 * NS),
+            "phase": PRUNE_PHASES[0],
+            "after": [start, 0],
+            "steps": 0,
+            "rows": 0,
+        }
+
+    def _prune_phases(self, work, budget):
+        """Continue the pass from its phase until the budget is spent; True when done.
+
+        Sessions come first: links and anchors are judged by the records
+        sessions keep. Each phase stores its position in `work["after"]`.
+        """
+        steps = {
+            "sessions": self._prune_sessions,
+            "links": self._prune_links,
+            "anchors": self._prune_anchors,
+            "deliveries": self._prune_deliveries,
+            "skipped": self._prune_skipped,
+            "summary": self._prune_summary,
+        }
+        while True:
+            phase = work["phase"]
+            if budget.spent():
+                return False
+            if not steps[phase](work, budget):
+                return False
+            if phase == "summary":
+                return True
+            work["phase"] = PRUNE_PHASES[PRUNE_PHASES.index(phase) + 1]
+            work["after"] = [work["start"], 0] if work["phase"] == "links" else [-(2**63), 0]
+
+    def _prune_session(self, session, floor, unlink=True):
+        """Prune one session's records before `floor`.
+
+        The last of them stays as a baseline anchor while the session is open,
+        and no fact of a record before the floor remains. A session left without
+        records loses its website link, unless `unlink` is false because the
+        caller deletes such links afterwards. The session's footprint is dropped
+        when anything changed. Returns the rows deleted plus one, and whether
+        the session kept an anchor.
+        """
+        same_stamp = self.ledger.latest_session_events_before(session, floor)
+        if not same_stamp:
+            return 1, False
+        uid, event = max(same_stamp, key=lambda row: event_order(row[1]))
+        # Keep one baseline for an open session, without contributing its
+        # bytes to a retained daily summary a second time.
+        keep = event["fields"].get("logid") == "0000000020"
+        deleted = self.ledger.delete_events_before(session, floor, uid if keep else "")
+        changed = deleted > 0
+        if keep:
+            if not event.get("anchor"):
+                fact = self.ledger.event_fact(uid)
+                event.update(
+                    anchor=True,
+                    generation_seed=fact["generation_seed"]
+                    if fact
+                    else event.get("generation_seed", event["uid"]),
+                )
+                self.ledger.update_event(event)
+                changed = True
+            # Deriving the session in full again gives its anchor a fact.
+            changed = self.ledger.delete_session_facts_before(session, floor) > 0 or changed
+        elif unlink and not self.ledger.has_session_events(session):
+            # A link stays as long as its session keeps any record. A link
+            # dropped earlier let a later record link the session again and
+            # count its bytes twice. The session is the table's key: one row,
+            # deleted without the session-key function.
+            self.db.execute(
+                "DELETE FROM session_site WHERE session=? AND event_ns<?", (session, floor)
+            )
+        if changed and self._footprints:
+            # Its next batch derives it in full again. Safe on rollback too.
+            self._footprints.pop(session, None)
+        return deleted + 1, keep
+
+    def _prune_sessions(self, work, budget):
+        """Prune each session with a record in [start, floor), in the order of the first.
+
+        A session is pruned whole the first time the scan meets it. The scan
+        meets the anchor it kept again later; by then a batch between steps
+        may have derived the session in full again, which gives the anchor a
+        fact. That fact is left for the next pass, as a batch after a whole
+        prune leaves it, so the session's footprint is not dropped twice.
+        """
+        floor, seen = work["floor"], set()
+        mark = (work["start"], floor)
+        if self._prune_anchored is None or self._prune_anchored[0] != mark:
+            # In memory: after a restart the anchor is pruned once more, unchanged
+            # but for such a fact, while every footprint is gone anyway.
+            self._prune_anchored = (mark, set())
+        anchored = self._prune_anchored[1]
+        while not budget.spent():
+            page = self.ledger.events_to_prune(work["after"], floor, PRUNE_PAGE)
+            if not page:
+                return True
+            for stamp, ident, session in page:
+                if session not in seen and session not in anchored:
+                    seen.add(session)
+                    rows, kept = self._prune_session(session, floor)
+                    budget.use(rows)
+                    if kept:
+                        anchored.add(session)
+                work["after"] = [stamp, ident]
+                if budget.spent():
+                    return False
+        return False
+
+    def _prune_links(self, work, budget):
+        """Delete the links in [start, floor) whose session keeps no record.
+
+        A session the pass emptied lost its link with its records; older links
+        of sessions without records went in earlier passes. These are the rest,
+        such as the link of an unsupported record, which keeps no event.
+        """
+        stale = "NOT " + self.ledger.has_events_sql("session_site.session")
+        while not budget.spent():
+            low, after = work["after"]
+            page = self.db.execute(
+                "SELECT event_ns,rowid," + stale + " FROM session_site"
+                " WHERE event_ns>=? AND event_ns<? AND (event_ns>? OR rowid>?)"
+                " ORDER BY event_ns,rowid LIMIT ?",
+                (low, work["floor"], low, after, SITE_LINK_PAGE),
+            ).fetchall()
+            if not page:
+                return True
+            gone = [row[1] for row in page if row[2]]
+            if gone:
+                self.db.execute(
+                    "DELETE FROM session_site WHERE rowid IN (" + ",".join("?" * len(gone)) + ")",
+                    gone,
+                )
+            work["after"] = [page[-1][0], page[-1][1]]
+            budget.use(len(page))
+        return False
+
+    def _prune_anchors(self, work, budget):
+        """Delete the facts of the anchors earlier passes kept.
+
+        Deriving a session in full gives its anchor a fact, which pruning
+        removes. The session's footprint goes too: the full path would insert
+        that fact again. Anchors this pass kept lost their facts with the
+        session's other records.
+        """
+        end = min(work["start"], work["floor"])
+        while not budget.spent():
+            page = self.ledger.prune_anchor_facts(work["after"], end, PRUNE_PAGE)
+            if not page:
+                return True
+            for _, _, session in page:
+                if session is not None and self._footprints:
                     self._footprints.pop(session, None)
-                same_stamp = self.ledger.latest_session_events_before(session, floor)
-                last = max(same_stamp, key=lambda row: event_order(row[1]))
-                event = last[1]
-                # Keep one baseline for an open session, without contributing its
-                # bytes to a retained daily summary a second time.
-                keep = event["fields"].get("logid") == "0000000020"
-                self.ledger.delete_events_before(session, floor, last[0] if keep else "")
-                if keep and not event.get("anchor"):
-                    fact = self.ledger.event_fact(last[0])
-                    event.update(
-                        anchor=True,
-                        generation_seed=fact["generation_seed"]
-                        if fact
-                        else event.get("generation_seed", event["uid"]),
-                    )
-                    self.ledger.update_event(event)
-            self.ledger.delete_facts_before(floor)
-            self.ledger.delete_deliveries_before(floor)
-            if self.ledger.supports_skipped:
-                self.ledger.delete_skipped_before(floor)
-            maximum = self.delivery_max()
-            if maximum is not None and maximum < floor:
-                self.set_state("delivery_max_ns", None)
-            cutoff = (
-                datetime.fromtimestamp(
-                    (timestamp_ns(now) - summary_days * 86400 * NS) // NS, self.zone()
-                )
-                .date()
-                .isoformat()
-            )
-            self.db.execute("DELETE FROM daily WHERE day<?", (cutoff,))
-            self.db.execute("DELETE FROM app_daily WHERE day<?", (cutoff,))
-            self.db.execute("DELETE FROM person_daily WHERE day<?", (cutoff,))
-            # Website rows are kept for at most SITE_DAYS; session links as long
-            # as their session keeps any record. A link dropped earlier let a
-            # later record link the session again and count its bytes twice.
-            site_cutoff = (
-                datetime.fromtimestamp(
-                    (timestamp_ns(now) - min(SITE_DAYS, summary_days) * 86400 * NS) // NS,
-                    self.zone(),
-                )
-                .date()
-                .isoformat()
-            )
-            self.db.execute("DELETE FROM site_daily WHERE day<?", (site_cutoff,))
-            self._prune_site_links(floor)
-            self.db.execute("DELETE FROM quality WHERE day<?", (cutoff,))
-            self.set_state("ledger_floor_ns", max(floor, self.state("ledger_floor_ns", 0)))
-            self.set_state("summary_floor_day", cutoff)
+            work["after"] = [page[-1][0], page[-1][1]]
+            budget.use(len(page))
+        return False
+
+    def _prune_deliveries(self, work, budget):
+        while not budget.spent():
+            count = self.ledger.delete_deliveries_page(work["floor"], PRUNE_PAGE)
+            budget.use(count)
+            if count < PRUNE_PAGE:
+                return True
+        return False
+
+    def _prune_skipped(self, work, budget):
+        if not self.ledger.supports_skipped:
+            return True
+        while not budget.spent():
+            count = self.ledger.delete_skipped_page(work["floor"], PRUNE_PAGE)
+            budget.use(count)
+            if count < PRUNE_PAGE:
+                return True
+        return False
+
+    def _prune_summary(self, work, budget):
+        """Summary rows past their retention, then the state that marks it: the last phase.
+
+        Rows go a page at a time, table by table (SUMMARY_TABLES, the table's
+        index in `work["after"][1]`): lowering the summary retention can expire
+        months of rows at once, and a website day is large on a busy site.
+        """
+        floor, cutoff = work["floor"], work["summary_cutoff"]
+        index = work["after"][1]
+        while index < len(SUMMARY_TABLES):
+            table = SUMMARY_TABLES[index]
+            # Website rows are kept for at most SITE_DAYS.
+            day = work["site_cutoff"] if table == "site_daily" else cutoff
+            while True:
+                if budget.spent():
+                    work["after"] = [work["after"][0], index]
+                    return False
+                count = self.db.execute(
+                    "DELETE FROM " + table + " WHERE rowid IN"
+                    " (SELECT rowid FROM " + table + " WHERE day<? LIMIT ?)",
+                    (day, PRUNE_PAGE),
+                ).rowcount
+                budget.use(count)
+                if count < PRUNE_PAGE:
+                    break
+            index += 1
+        maximum = self.delivery_max()
+        if maximum is not None and maximum < floor:
+            self.set_state("delivery_max_ns", None)
+        self.set_state("ledger_floor_ns", max(floor, self.state("ledger_floor_ns", 0)))
+        self.set_state("summary_floor_day", cutoff)
+        return True
+
+    def _prune_at_once(self, work, budget):
+        """The whole pass in one step, for a ledger without the indexes steps use."""
+        floor = work["floor"]
+        for session in self.ledger.sessions_before(floor):
+            # Every session with a record before the floor, as before steps.
+            if self._footprints:
+                self._footprints.pop(session, None)
+            # _prune_site_links below deletes the links of emptied sessions.
+            budget.use(self._prune_session(session, floor, unlink=False)[0])
+        self.ledger.delete_facts_before(floor)
+        self.ledger.delete_deliveries_before(floor)
+        if self.ledger.supports_skipped:
+            self.ledger.delete_skipped_before(floor)
+        self._prune_site_links(floor)
+        work["after"] = [0, 0]
+        summary = _PruneBudget(float("inf"), None)
+        self._prune_summary(work, summary)
+        budget.use(summary.used)
 
     def _prune_site_links(self, floor):
         """Delete the session links older than `floor` whose session keeps no record.

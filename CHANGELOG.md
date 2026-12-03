@@ -42,6 +42,14 @@
   In a benchmark with sessions of 900 records, a batch took 26 s before and
   under 1 s now ([measurements](docs/operations/CAPACITY.md#long-lived-sessions)).
   The first batches after a restart still derive in full.
+- **Accounting stalls during the hourly cleanup.** The cleanup of old ledger
+  records ran in one transaction, and no new batch was stored until it ended:
+  about 3 minutes for an hour of old records on a busy test site, and 14 to
+  22 minutes while the service caught up on a backlog. It now runs in steps of
+  at most 10 seconds with a batch after each, continues after a restart, and
+  leaves the database as before; see
+  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). New metrics show
+  a cleanup under way and how long the last one took.
 - **FortiGate offset after a failed batch.** A batch that recorded a new
   FortiGate UTC offset and then failed rolled the stored offset back but kept
   using the new one, so later records without an offset field could be counted

@@ -66,6 +66,9 @@ class UsageServiceTests(unittest.TestCase):
         )
         engine = u.Engine(store, fetch=raw_api([]))
         cursor = a.timestamp_ns("2026-10-20T12:00:00Z")
+        # A pass the hourly prune began: the storage prune finishes it.
+        self.assertFalse(store.prune_step(cursor, 2, 400, rows=1))
+        engine.prune_pending = True
         sizes = iter([5000, 5000, 5000, 800, 800])
         calls = []
         original = store.prune
@@ -80,6 +83,10 @@ class UsageServiceTests(unittest.TestCase):
         ):
             engine.fit_storage(cursor)
         self.assertEqual(calls, [2, 1])
+        self.assertIsNone(store.state("prune_pass"))
+        self.assertFalse(engine.prune_pending)
+        # The hourly pass would prune less than this; it is next due in an hour.
+        self.assertGreater(engine.prune_due, u.time.time() + 3500)
         report = store.report("2026-10-17T00:00:00Z", "2026-10-21T00:00:00Z")
         self.assertEqual(report["totals"]["upload_bytes"], 200)
         with unittest.mock.patch.object(engine, "used_bytes", lambda: 5000):

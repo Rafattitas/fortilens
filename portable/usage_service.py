@@ -78,6 +78,9 @@ REPORT_RETRY_SECONDS = 600
 LATE_SWEEP_SECONDS = 600
 # A failed hourly prune is tried again after this long, not before every batch.
 PRUNE_RETRY_SECONDS = 600
+# The hourly prune runs in steps of at most about this long, with a batch after
+# each, so processing lag grows by one step instead of the whole prune.
+PRUNE_STEP_SECONDS = 10
 LATE_WINDOW_SECONDS = 1800
 LATE_BUCKET_SECONDS = 300
 # Rules whose subject starts with a WAN line name.
@@ -626,6 +629,13 @@ class Engine:
         self._live_failure = None
         self._interface_sample = None
         self.step_seconds = None
+        # The hourly prune: when its next step is due, whether a pass is under
+        # way, and the time the last finished pass and its longest step took,
+        # lock waits and commits included.
+        self.prune_due = 0
+        self.prune_pending = False
+        self.prune_seconds = None
+        self.prune_longest_step_seconds = None
         self.device = None
         self._device_attempt = None
         self.live_compatibility = None
@@ -1091,10 +1101,17 @@ class Engine:
                 return
             days = self.config.get("accounting_ledger_days", 3)
             summary = self.config.get("accounting_summary_days", 400)
+            pruned = False
             while days > 1 and self.used_bytes() > limit * 0.9:
                 days -= 1
                 self.store.prune(cursor, days, max(days, summary))
+                pruned = True
                 log_failure("accounting_storage_pruned", str(days))
+            if pruned:
+                # Store.prune finished any pass under way and pruned further than
+                # the hourly pass would, which is next due in an hour.
+                self.prune_pending = False
+                self.prune_due = max(self.prune_due, time.time() + 3600)
             if self.used_bytes() > limit:
                 raise ServiceError("accounting_storage_limit")
 
@@ -2199,34 +2216,57 @@ class Engine:
                 log_failure("alert_step_failed", safe_error(exc))
             self.stop.wait(60)
 
+    def prune_step(self):
+        """One step of the hourly prune pass; True when no pass is left.
+
+        Each step is its own transaction under the lock, so the batch after it
+        is stored without waiting for the whole pass. A pass a restart
+        interrupted continues with the next step.
+        """
+        with self.lock:
+            cursor = self.store.state("checkpoint_ns")
+            if not cursor:
+                return True
+            finished = self.store.prune_step(
+                cursor,
+                self.config.get("accounting_ledger_days", 3),
+                self.config.get("accounting_summary_days", 400),
+                seconds=PRUNE_STEP_SECONDS,
+            )
+            if finished:
+                # Hand freed space back so the file does not keep its peak size.
+                self.store.reclaim_space()
+            return finished
+
     def run(self):
-        last_metadata, last_prune, last_wan, last_late = 0, 0, 0, 0
+        last_metadata, last_wan, last_late = 0, 0, 0
+        pass_began, steps = 0, []
         while not self.stop.is_set():
             now = time.time()
             caught_up = True
             try:
-                if now - last_prune >= 3600:
+                if now >= self.prune_due:
                     # Retention must keep running when ingestion stops at the
-                    # storage ceiling, so a failed poll cannot skip it.
+                    # storage ceiling, so a failed poll cannot skip it. A pass
+                    # runs one step per loop, with a batch after each.
+                    if not self.prune_pending:
+                        pass_began, steps = now, []
                     try:
-                        with self.lock:
-                            cursor = self.store.state("checkpoint_ns")
-                            if cursor:
-                                self.store.prune(
-                                    cursor,
-                                    self.config.get("accounting_ledger_days", 3),
-                                    self.config.get("accounting_summary_days", 400),
-                                )
-                                # Hand freed space back so the file does not keep its peak size.
-                                self.store.reclaim_space()
-                        last_prune = now
+                        finished = self.prune_step()
+                        steps.append(time.time() - now)
+                        self.prune_pending = not finished
+                        if finished:
+                            self.prune_due = pass_began + 3600
+                            self.prune_seconds = round(sum(steps), 3)
+                            self.prune_longest_step_seconds = round(max(steps), 3)
                     except Exception as exc:
                         log_failure("accounting_prune_failed", safe_error(exc))
-                        # Each attempt can run for minutes before it rolls back.
-                        # Retrying before every batch left almost no time to
-                        # read new records, so wait a while after this one
-                        # ended, not after it started.
-                        last_prune = time.time() - 3600 + PRUNE_RETRY_SECONDS
+                        # A failed step rolls back. A pass under way stays
+                        # stored and pending, and continues from its last
+                        # committed step. Retrying before every batch left
+                        # almost no time to read new records, so wait a while
+                        # after this attempt ended.
+                        self.prune_due = time.time() + PRUNE_RETRY_SECONDS
                 metadata_interval = (
                     3600
                     if self.store.inventory.get("interfaces")
@@ -2266,11 +2306,13 @@ class Engine:
                     # A full/unavailable database cannot persist its own failure.
                     # Keep in-memory failure evidence and the worker alive.
                     log_failure("accounting_failure_state_unavailable")
-            self.stop.wait(
-                self.config.get("accounting_poll_seconds", 30)
-                if caught_up or not self.last_poll_ok
-                else 0.05
-            )
+            if self.prune_pending and self.last_poll_ok and self.prune_due <= now:
+                wait = 0.05  # the pass's next step, right after this batch
+            elif caught_up or not self.last_poll_ok:
+                wait = self.config.get("accounting_poll_seconds", 30)
+            else:
+                wait = 0.05
+            self.stop.wait(wait)
 
 
 def metric_line(name, value, labels=None):
@@ -2310,6 +2352,11 @@ def metrics(engine):
         "fortilens_accounting_parser_rejections", details.get("parser_rejections", 0)
     )
     output += metric_line("fortilens_accounting_late_rejections", details.get("late_rejections", 0))
+    output += metric_line("fortilens_accounting_prune_pending", int(bool(engine.prune_pending)))
+    output += metric_line("fortilens_accounting_prune_seconds", engine.prune_seconds)
+    output += metric_line(
+        "fortilens_accounting_prune_longest_step_seconds", engine.prune_longest_step_seconds
+    )
     truncated = 0
     for period in ("today", "week", "month"):
         report = engine.report(period)
