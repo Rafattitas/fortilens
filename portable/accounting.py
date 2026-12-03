@@ -96,6 +96,18 @@ def person_name(labels):
     return None
 
 
+def catalog_entry(labels):
+    """The application catalog entry a record's labels give, or None."""
+    appid = labels.get("appid", "")
+    if appid.isdigit() and appid != "0" and labels.get("app"):
+        return {
+            "app": labels["app"],
+            "category": labels.get("appcat", ""),
+            "risk": labels.get("apprisk", ""),
+        }
+    return None
+
+
 # Public suffixes under which the registrable name has three labels. A short
 # list, not the full Public Suffix List: other two-level suffixes show one level
 # too short (for example "example.co.xx" as "co.xx").
@@ -678,10 +690,22 @@ def event_order(event):
     )
 
 
-def derive_session(events, inventory, config):
+def derive_session(events, inventory, config, *, start=None, end=None):
+    """Derive one fact per event of a session, in event order.
+
+    The derivation is a left fold: only seven values pass from one event to
+    the next. `start` resumes a fold from those values, and `end` (a dict)
+    receives them after the last event. Deriving events A, then events B from
+    A's end state, gives the same facts as deriving A and B together whenever
+    every event of B sorts after every event of A.
+    """
     zone = zone_of(config)
     previous, ended, generation, previous_time, previous_duration = {}, False, None, None, None
     previous_start, previous_mac = None, None
+    if start is not None:
+        previous, ended, generation = dict(start["previous"]), start["ended"], start["generation"]
+        previous_time, previous_duration = start["previous_time"], start["previous_duration"]
+        previous_start, previous_mac = start["previous_start"], start["previous_mac"]
     results = []
     for event in sorted(events, key=event_order):
         f, flags = event["fields"], []
@@ -834,6 +858,16 @@ def derive_session(events, inventory, config):
             inferred_start,
             current_mac,
             f.get("logid") == "0000000013",
+        )
+    if end is not None:
+        end.update(
+            previous=dict(previous),
+            ended=ended,
+            generation=generation,
+            previous_time=previous_time,
+            previous_duration=previous_duration,
+            previous_start=previous_start,
+            previous_mac=previous_mac,
         )
     return results
 
@@ -2195,6 +2229,10 @@ class Store(StoreReports):
         """
         rows = self._batch[table]
         if key not in rows:
+            # A detached batch folds facts on their own and never reads stored rows.
+            if self._batch.get("detached"):
+                rows[key] = None
+                return None
             found = self.db.execute(self._ROW_SELECT[table], key).fetchone()
             rows[key] = (
                 None
@@ -2426,11 +2464,7 @@ class Store(StoreReports):
         if person is None:
             return
         if sign > 0:
-            first = self._batch["people_first"]
-            if first is None:
-                first = self.state("people_first_ns")
-            if first is None or fact["event_ns"] < first:
-                self._batch["people_first"] = fact["event_ns"]
+            self._note_people_first(fact["event_ns"])
         key = (fact["day"], fact["device_id"], fact["vlan"]["key"], person)
         value = self._row("person_daily", key)
         if value is None:
@@ -2450,29 +2484,44 @@ class Store(StoreReports):
             value["event_ns"] = max(value["event_ns"], fact["event_ns"])
         self._put("person_daily", key, value if value["records"] > 0 else None)
 
+    def _note_people_first(self, event_ns):
+        """The earliest record that names a person; it only ever moves earlier."""
+        first = self._batch["people_first"]
+        if first is None:
+            first = self.state("people_first_ns")
+        if first is None or event_ns < first:
+            self._batch["people_first"] = event_ns
+
     def _remember_labels(self, fact, labels):
         """Record when labelled evidence starts and each endpoint's latest profile."""
+        self._remember_first(fact["event_ns"])
+        entry = catalog_entry(labels)
+        if entry is not None:
+            self._remember_app(labels["appid"], entry)
+        self._remember_profile(fact, labels)
+
+    def _remember_first(self, event_ns):
+        """The earliest labelled record; it only ever moves earlier."""
         batch = self._batch
         first = (
             batch["first"] if batch["first"] is not None else self.state("applications_first_ns")
         )
-        if first is None or fact["event_ns"] < first:
-            first = fact["event_ns"]
+        if first is None or event_ns < first:
+            first = event_ns
         batch["first"] = first
-        appid = labels.get("appid", "")
-        if appid.isdigit() and appid != "0" and labels.get("app"):
-            entry = {
-                "app": labels["app"],
-                "category": labels.get("appcat", ""),
-                "risk": labels.get("apprisk", ""),
-            }
-            known = getattr(self, "_catalog_seen", None)
-            if known is None:
-                known = self._catalog_seen = {}
-            pending = batch.setdefault("catalog", {})
-            if pending.get(appid, known.get(appid)) != entry:
-                # Remembered as written only after the batch commits (see ingest).
-                pending[appid] = entry
+
+    def _remember_app(self, appid, entry):
+        """Queue an application's name for the catalog when it differs from the known one."""
+        known = getattr(self, "_catalog_seen", None)
+        if known is None:
+            known = self._catalog_seen = {}
+        pending = self._batch.setdefault("catalog", {})
+        if pending.get(appid, known.get(appid)) != entry:
+            # Remembered as written only after the batch commits (see ingest).
+            pending[appid] = entry
+
+    def _remember_profile(self, fact, labels):
+        """Keep the endpoint's latest detection labels and the person it last named."""
         profile = {name: labels[key] for key, name in PROFILE_LABELS.items() if labels.get(key)}
         # Only a device known by its MAC address keeps the person beside it. Other
         # identities last one session or one record, so a profile for each of them
