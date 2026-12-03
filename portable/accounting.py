@@ -2776,6 +2776,9 @@ class Store(StoreReports):
                 runs = catalog.setdefault(own["appid"], [])
                 if not runs or runs[-1] != entry:
                     runs.append(entry)
+                    # Replaying runs leaves the same pending entry as replaying
+                    # the last two: the last differs from the one before it.
+                    del runs[:-2]
             stub = [
                 index,
                 {"device_id": device, "identity_kind": fact["identity_kind"], "event_ns": stamp},
