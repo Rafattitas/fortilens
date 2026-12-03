@@ -1145,7 +1145,8 @@ class Engine:
                 with self.store.db:
                     self.store.set_state("last_poll_seconds", now)
                     self.store.set_state("last_batch_records", len(records))
-                    self.store.set_state("last_batch", result)
+                    # How sessions were derived: the tail path, or in full and why.
+                    self.store.set_state("last_batch", {**result, "derive": self.store.last_derive})
                     self.store.set_state("last_query_requests", budget["requests"])
                     self._note_scope(result)
         else:
