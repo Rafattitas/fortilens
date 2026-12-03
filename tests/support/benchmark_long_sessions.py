@@ -20,8 +20,9 @@ them on long-session devices, some without a MAC address, some local
 
 Each measured batch prints one JSON line: wall and CPU time, records per second,
 ledger event and fact decodes per new event (CompactLedger._decode_event and
-_decode_fact are counted), facts inserted and deleted, and the peak resident
-memory so far. A summary line follows. Timing is informational, not a CI
+_decode_fact are counted), facts inserted and deleted, read and write system
+calls and bytes written to storage (Linux only, else null), and the peak
+resident memory so far. A summary line follows. Timing is informational, not a CI
 threshold. The defaults run in well under a minute.
 
 A run the size of a busy site (about 780 long sessions and 2,300 short sessions
@@ -510,6 +511,19 @@ def peak_rss_mib():
     return round(peak / (1024 * 1024 if sys.platform == "darwin" else 1024), 1)
 
 
+def io_counters():
+    """This process's I/O counters from Linux /proc/self/io, or None elsewhere."""
+    try:
+        with open("/proc/self/io", encoding="ascii") as stream:
+            return {key: int(value) for key, value in (line.split(":") for line in stream)}
+    except (OSError, ValueError):
+        return None
+
+
+def io_delta(before, after, key):
+    return after[key] - before[key] if before and after else None
+
+
 def ratio(count, events):
     return round(count / events, 2) if events else None
 
@@ -537,9 +551,11 @@ def run(module, directory, model, args, counts):
             for offset in range(0, max(len(records), 1), BATCH_LIMIT):
                 part = records[offset : offset + BATCH_LIMIT]
                 counts.update(dict.fromkeys(counts, 0))
+                before = io_counters()
                 wall, cpu = time.perf_counter(), time.process_time()
                 result = store.ingest(part, checkpoint=checkpoint)
                 wall, cpu = time.perf_counter() - wall, time.process_time() - cpu
+                after = io_counters()
                 new = result["new_events"]
                 row = {
                     "window": number,
@@ -553,6 +569,9 @@ def run(module, directory, model, args, counts):
                     "fact_decodes_per_new_event": ratio(counts["fact_decodes"], new),
                     "facts_inserted": counts["facts_inserted"],
                     "facts_deleted": counts["facts_deleted"],
+                    "read_syscalls": io_delta(before, after, "syscr"),
+                    "write_syscalls": io_delta(before, after, "syscw"),
+                    "written_bytes": io_delta(before, after, "write_bytes"),
                     "peak_rss_mib": peak_rss_mib(),
                 }
                 rows.append(row)
