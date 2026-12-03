@@ -155,6 +155,7 @@ PUBLIC_FILES = (
     "tests/test_accounting.py",
     "tests/test_compact_accounting.py",
     "tests/support/benchmark_accounting.py",
+    "tests/support/benchmark_long_sessions.py",
     "tests/support/benchmark_scale.py",
     "tests/support/compare_engines.py",
     "tests/test_accounting_migrate.py",
