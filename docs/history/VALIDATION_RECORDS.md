@@ -478,3 +478,58 @@ tests passed; the 15 tests that need Node.js or Git were run separately and
 passed. Building the release archives was not run on the test server (its
 package mirror was unreachable at usable speed); no release file list changed.
 The page was reviewed by the operator on the real installation.
+
+## Long-lived sessions on the test installation, 2026-12-03
+
+Release candidates built from `codex/incremental-derive` and installed with
+`sudo ./install.sh --upgrade` on the web-managed test installation, which runs
+the accounting service with a 2-CPU and 512 MiB limit. Before the upgrade its
+writer was about 40 hours (2,420 minutes of logs) behind.
+
+- `00f6dfe`, the tail path alone: the first batch after the restart derived
+  2,035 sessions in full and built 871 footprints in about 10 minutes, as
+  expected. The hourly cleanup then failed with `SQLITE_FULL` (its statement
+  journal outgrew the 16 MiB `/tmp`) and was tried again before every batch,
+  so no further batch completed. The cleanup fix (`96bcd2f`) deletes website
+  links a page at a time and waits 10 minutes after a failure.
+- `96bcd2f`: the first batch after the restart again took about 9 minutes.
+  From the second batch on, 700 to 850 sessions a batch took the tail path,
+  and every full derivation was a session without a footprint; no other
+  fallback occurred. The lag fell from 2,440 to 1,553 minutes in 34 minutes:
+  30 to 50 minutes of logs a minute while batches held 2,000 to 3,000 records,
+  10 to 20 while they held 6,000 to 10,000. The writer stored about 830
+  received records a second and used about one CPU core; derivation took about
+  30% of its time (py-spy, 2 minutes). Footprints held grew to 2,630 in
+  14 MiB. Memory stayed at its limit, mostly page cache, with about 6,000 to
+  8,000 limit hits a minute.
+- `4b69212`, the final code with this documentation's first part: the first
+  batch after the restart derived 5,654 sessions in full and built 1,054
+  footprints in about 21 minutes, at a point of the backlog with about 9,400
+  records a batch and while benchmarks shared the disk. Then about 1,100
+  sessions a batch took the tail path, again with no fallback but sessions
+  without a footprint, and over seven minutes the writer stored about 980
+  received records a second, about 12 minutes of logs a minute at 10,000
+  records a batch. No error or failed cleanup was logged.
+
+Checks on the final code (`f0ad253`) and on this documentation: Ruff,
+formatting and the repository check passed, 855 unit tests passed (32 skipped
+that need Node.js or Git), line and branch coverage 86.24%.
+`tests/support/compare_engines.py` compared every table with `804cc1a` after
+every batch in 14 scenarios (both storage formats, pruning, reopening, websites,
+evicted and oversized footprints, the session event limit and the tail path
+turned off): all identical, with up to 4,747 sessions derived on the tail path
+in one run.
+
+Writer SQLite cache, measured and left at 2 MiB: on the busy-site benchmark
+under the service's limits (0.5 CPU, 512 MiB), three alternating runs each gave
+a median batch of 3.34 to 3.42 s at 2 MiB and 3.05 to 3.13 s at 64 MiB, with
+read system calls per batch falling from about 78,000 to 12,500. The 64 MiB
+cache raised peak memory from about 174 to 239 MiB and roughly doubled the
+memory-limit hits (about 1,000 to 1,900 a run), and one run at 32 MiB was no
+faster than 2 MiB. On an installation whose accounting memory is already at its
+limit, that page cache matters more than a 9% shorter batch, so the cache is
+unchanged; a live comparison would be needed first.
+
+Not verified: the writer once the backlog is cleared, at the site's live record
+rate during working hours; a FortiGate offset change on live traffic; and a live
+site with footprints near their 8,192-session or 32 MiB limit.

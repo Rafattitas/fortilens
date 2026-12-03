@@ -121,8 +121,19 @@ websites, both storage formats, evicted or oversized footprints and the new
 path turned off: all identical, with up to 4,747 sessions derived the new way
 in one run.
 
+On a test installation about 40 hours behind its logs (accounting service at
+2 CPUs and 512 MiB), from the second batch after the upgrade 700 to 850
+sessions a batch took the new path, and the backlog shrank from 2,440 to 1,553
+minutes of logs in 34 minutes: 10 to 50 minutes of logs a minute, depending on
+how many records those minutes held. Over five minutes the writer stored about
+830 received records a second. Deriving sessions then took about 30% of the
+writer's time; parsing records and writing them to the ledger took most of the
+rest. 2,630 footprints held 14 MiB.
+
 The footprints exist only in memory. After a restart each session is derived in
-full once more, so the first batches after a restart take as long as before.
+full once more, so the first batches after a restart take as long as before: on
+that installation the first batch took about 9 minutes (2,035 sessions derived
+in full) and, at a busier point of the backlog, 21 minutes (5,654 sessions).
 `last_batch.derive` in the service state shows how many sessions each batch
 derived each way.
 
