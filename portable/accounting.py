@@ -3025,9 +3025,15 @@ class Store(StoreReports):
         try:
             self._ingest(normalized, rejected, checkpoint, scope, added, counts)
         except BaseException:
-            # A failed batch rolls back; footprints may describe what it wrote.
+            # A failed batch rolls back; footprints may describe what it wrote,
+            # and a FortiGate offset it recorded is rolled back with it.
             self._footprints.clear()
             self._staged = None
+            self._zone_seen = None
+            try:
+                self._load_zone()
+            except Exception:
+                pass  # The batch's own failure is the one to report.
             raise
         # Committed: the footprints this batch made describe the stored rows now.
         for session, footprint in self._staged.items():
