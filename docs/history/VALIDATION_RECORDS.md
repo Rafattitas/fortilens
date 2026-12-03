@@ -487,12 +487,12 @@ the accounting service with a 2-CPU and 512 MiB limit. Before the upgrade its
 writer was about 40 hours (2,420 minutes of logs) behind.
 
 - `00f6dfe`, the tail path alone: the first batch after the restart derived
-  2,035 sessions in full and built 871 footprints in about 10 minutes, as
-  expected. The hourly cleanup then failed with `SQLITE_FULL` (its statement
-  journal outgrew the 16 MiB `/tmp`) and was tried again before every batch,
-  so no further batch completed. The cleanup fix (`96bcd2f`) deletes website
+  2,035 sessions in full and built 871 footprints. The hourly cleanup failed
+  with `SQLITE_FULL` (its statement journal outgrew the 16 MiB `/tmp`) and was
+  tried again before every batch, so no further batch completed before the
+  next release candidate. The cleanup fix (`96bcd2f`) deletes website
   links a page at a time and waits 10 minutes after a failure.
-- `96bcd2f`: the first batch after the restart again took about 9 minutes.
+- `96bcd2f`: the first batch was stored about 9 minutes after the restart.
   From the second batch on, 700 to 850 sessions a batch took the tail path,
   and every full derivation was a session without a footprint; no other
   fallback occurred. The lag fell from 2,440 to 1,553 minutes in 34 minutes:
@@ -504,12 +504,39 @@ writer was about 40 hours (2,420 minutes of logs) behind.
   8,000 limit hits a minute.
 - `4b69212`, the final code with this documentation's first part: the first
   batch after the restart derived 5,654 sessions in full and built 1,054
-  footprints in about 21 minutes, at a point of the backlog with about 9,400
-  records a batch and while benchmarks shared the disk. Then about 1,100
-  sessions a batch took the tail path, again with no fallback but sessions
-  without a footprint, and over seven minutes the writer stored about 980
-  received records a second, about 12 minutes of logs a minute at 10,000
-  records a batch. No error or failed cleanup was logged.
+  footprints, at a point of the backlog with about 9,400 records a batch and
+  while benchmarks shared the disk; it was stored about 21 minutes after the
+  restart. Then about 1,100 sessions a batch took the tail path, again with no
+  fallback but sessions without a footprint, and over seven minutes the writer
+  stored about 980 received records a second, about 12 minutes of logs a
+  minute at 10,000 records a batch. No error or failed cleanup was logged.
+
+The service prunes the ledger before its first batch and then hourly, on the
+same thread, so it stores no batch while a prune runs. Most of the 21 minutes
+before `4b69212`'s first batch was most likely its prune: until about 12:21 UTC
+the container showed the low CPU, shrinking process memory and frequent
+memory-limit hits of the hourly prunes at 13:05 and 14:05, which without a
+restart kept the writer from storing a batch for 22 and 21 minutes (including
+the first batch after each). They removed about 9 and 15.5 hours of old
+records, and the restart prune about 15.5 hours, like the 14:05 one. The same
+signs cover about 6 of `96bcd2f`'s 9 minutes. These earlier prunes were
+inferred from the stored `last_batch` and the container's counters only; the
+first batch's own time was not measured.
+
+The backlog was cleared between 14:37 and 14:50 UTC (about 14:45 at the
+preceding rate). From 14:50 to 16:40, py-spy samples of the writer and the
+stored `ledger_floor_ns` showed when each prune ran and committed. Outside
+prunes and the minute after each, the lag averaged 22 seconds and never
+exceeded 39 (277 samples, 20 seconds apart), while traffic fell from about
+2,000 to 3,000 new records a batch to about 500 to 750. The 15:05 prune
+removed 4.6 hours of old records (30 November 10:27 to 15:04 UTC), as much log
+time as the writer had processed since the 14:05 prune, and ran for about
+14 minutes (lag peak 14.3 minutes): about 5 minutes in old session records, 3
+in old deliveries, 2 in skipped records, 1 in website links and 2 in the
+remaining deletes and the commit, about 1.5 of them after the new floor was
+already visible to other connections. The 16:05 prune removed one hour and ran
+for about 3 minutes; no batch was stored for about 3.5 minutes, the lag peaked
+at 3.6 minutes and was 17 seconds at the next sample.
 
 Checks on the final code (`f0ad253`) and on this documentation: Ruff,
 formatting and the repository check passed, 855 unit tests passed (32 skipped
@@ -530,6 +557,7 @@ faster than 2 MiB. On an installation whose accounting memory is already at its
 limit, that page cache matters more than a 9% shorter batch, so the cache is
 unchanged; a live comparison would be needed first.
 
-Not verified: the writer once the backlog is cleared, at the site's live record
-rate during working hours; a FortiGate offset change on live traffic; and a live
-site with footprints near their 8,192-session or 32 MiB limit.
+Not verified: the writer at the site's busiest hours (the samples above were
+14:50 to 16:40 UTC); how long the first batch after a restart takes on its own;
+a FortiGate offset change on live traffic; and a live site with footprints near
+their 8,192-session or 32 MiB limit.

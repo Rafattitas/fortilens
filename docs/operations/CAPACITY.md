@@ -130,12 +130,38 @@ how many records those minutes held. Over five minutes the writer stored about
 writer's time; parsing records and writing them to the ledger took most of the
 rest. 2,630 footprints held 14 MiB.
 
-The footprints exist only in memory. After a restart each session is derived in
-full once more, so the first batches after a restart take as long as before: on
-that installation the first batch took about 9 minutes (2,035 sessions derived
-in full) and, at a busier point of the backlog, 21 minutes (5,654 sessions).
-`last_batch.derive` in the service state shows how many sessions each batch
-derived each way.
+The footprints exist only in memory. After a restart the first batch derives
+each of its sessions in full once more: 5,654 sessions on that installation, at
+a point of the backlog with about 9,400 records a batch. The service prunes
+before that batch ([Hourly pruning](#hourly-pruning)), and the batch was stored
+21 minutes after the restart. Most of that was most likely the prune: it
+removed about as much as the hourly prune two hours later, which kept the
+writer from storing a batch for 21 minutes without a restart. The batch's own
+time was not measured. `last_batch.derive` in the service state shows how many
+sessions each batch derived each way.
+
+Once that installation had caught up, its processing lag between prunes, after
+the first batch that followed each, stayed under 40 seconds (a mean of
+22 seconds over two hours of live traffic, sampled every 20 seconds).
+
+## Hourly pruning
+
+Every hour, and before the first batch after a restart, the accounting service
+removes the records that have left the ledger retention. It stores no new batch
+while it does, so processing lag grows by the prune's duration and then falls
+back. On the test installation above, a prune that removed one hour of old
+records took about 3 minutes, and no batch was stored for about 3.5; the lag
+peaked at 3.6 minutes and was back under 40 seconds within a minute.
+
+Each prune removes the records older than the processing checkpoint less the
+ledger retention: as much log time as the service processed since the previous
+successful prune, about an hour in normal operation. While the service catches
+up on a backlog, that is many hours: on the same installation, prunes that
+removed about 4.6 to 15.5 hours of old records kept the writer from storing a
+batch for 14 to 22 minutes (for the longer ones, including the first batch
+after the prune). In the 14-minute prune, py-spy samples put about 5 minutes in
+old session records, 3 in old deliveries, 2 in skipped records, 1 in website
+links and 2 in the remaining deletes and the commit.
 
 ## Loki memory
 
