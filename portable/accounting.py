@@ -183,6 +183,16 @@ SHADOW_TABLES = ("quality", "daily", "app_daily", "site_daily", "person_daily")
 STUB_LABELS = (*PROFILE_LABELS, "user", "unauthuser")
 DAILY_REPRESENTATIVE = ("event_ns", "hostname", "ip", "mac", "source_interface", "identity_kind")
 APP_REPRESENTATIVE = ("event_ns", "hostname", "ip", "mac", "identity_kind")
+# Fields the full path reads or rewrites in a stored summary row when it takes
+# facts out and adds them back. A row missing one makes the full path fail or
+# add the field at the end of the row, so the tail path leaves that row to it.
+AMOUNTS = ("upload_bytes", "download_bytes", "pending_upload_bytes", "pending_download_bytes")
+ROW_KEYS = {
+    "daily": (*AMOUNTS, "records", "flag_counts", *DAILY_REPRESENTATIVE),
+    "app_daily": (*AMOUNTS, "records", "risk", *APP_REPRESENTATIVE),
+    "site_daily": ("upload_bytes", "download_bytes", "records", "first_event_ns", "event_ns"),
+    "person_daily": ("upload_bytes", "download_bytes", "records", "first_event_ns", "event_ns"),
+}
 
 
 class ReportTooLarge(Exception):
@@ -2809,19 +2819,25 @@ class Store(StoreReports):
     def _counted_rows_consistent(self, footprint, shadows):
         """True when the closed form equals taking the facts out and adding them back.
 
-        Each summary row must still hold at least the session's records. A row
-        shared with other sessions must keep every flag count the session adds,
-        and an application row must not be older than the session's newest fact
-        in it. Each device profile must already be at least as new as the
-        session's labels. Rows are read as this batch sees them; nothing is written.
+        Each summary row must have the fields the full path reads and still hold
+        at least the session's records. A row shared with other sessions must
+        keep every flag count the session adds, and an application row must not
+        be older than the session's newest fact in it. Each device profile must
+        already be at least as new as the session's labels. Rows are read as this
+        batch sees them; nothing is written.
         """
         for table, key, shadow in shadows:
             row = self._row(table, key)
             if table == "quality":
-                if row is None or row[0] < shadow[0]:
+                if not isinstance(row, list) or len(row) != 3 or row[0] < shadow[0]:
                     return False
                 continue
-            if row is None or row["records"] < shadow["records"]:
+            if (
+                not isinstance(row, dict)
+                or any(column not in row for column in ROW_KEYS[table])
+                or (table == "daily" and not isinstance(row["flag_counts"], dict))
+                or row["records"] < shadow["records"]
+            ):
                 return False
             if row["records"] == shadow["records"]:
                 continue
@@ -2857,8 +2873,9 @@ class Store(StoreReports):
                     if row[0] == shadow[0]
                     else [row[0], min(row[1], shadow[1]), max(row[2], shadow[2])]
                 )
-                if value != row:
-                    self._put(table, key, value)
+                # Written even when unchanged, as the full path does: a REPLACE gives
+                # the row a new rowid, and so its place in an unordered scan.
+                self._put(table, key, value)
                 continue
             if row["records"] == shadow["records"]:
                 value = shadow
@@ -2894,8 +2911,7 @@ class Store(StoreReports):
                 else:
                     value["first_event_ns"] = min(value["first_event_ns"], shadow["first_event_ns"])
                     value["event_ns"] = max(value["event_ns"], shadow["event_ns"])
-            if json.dumps(value) != json.dumps(row):
-                self._put(table, key, value)
+            self._put(table, key, value)
         for appid, runs in footprint["catalog"].items():
             for entry in runs:
                 self._remember_app(appid, entry)
@@ -2989,7 +3005,6 @@ class Store(StoreReports):
         }
         if self._footprints is None:
             self._footprints = OrderedDict()
-        self._check_footprints()
         self._staged = {}
         self.last_derive = {
             "tail": 0,
@@ -3126,6 +3141,9 @@ class Store(StoreReports):
                 if new_event:
                     affected.add(event["session"])
                     added[event["session"]].append(event["event_ns"])
+            # A session to derive was added by a write of this batch, so the batch
+            # holds the write lock: no other connection can commit until it ends.
+            self._check_footprints()
             # Sorted: a set's order varies between processes, and the first fact of a
             # daily row supplies its representative identifiers.
             for session in sorted(affected):
@@ -3147,7 +3165,6 @@ class Store(StoreReports):
                 "Ledger retention must cover at least one day; summary retention must cover the ledger"
             )
         floor = timestamp_ns(now) - ledger_days * 86400 * NS
-        self._check_footprints()
         with self.db, self.ledger.write_unit():
             sessions = self.ledger.sessions_before(floor)
             for session in sessions:
