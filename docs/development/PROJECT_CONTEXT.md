@@ -211,6 +211,13 @@ are compared by event, since their row ids may differ), and
 `tests/test_accounting_incremental*.py` must pass. Measured effects are in
 [CAPACITY.md](../operations/CAPACITY.md#long-lived-sessions).
 
+The hourly prune runs as a pass of short steps with a batch after each
+([pruning](../architecture/ACCOUNTING_ENGINE.md#pruning)). The earlier
+single-transaction prune is the reference: `tests/test_accounting_prune.py`
+keeps it as an oracle, and `compare_engines.py` with `--new-set
+PRUNE_STEP_ROWS=37` against a base worktree, and `--prune-between` between two
+engines that both prune in steps, must find every table identical.
+
 Managed Devices and Reports are distinct presentations of the same received
 accounting evidence. Devices focuses on the searchable/paginated endpoint
 table and per-device history. Reports shows period totals, a top-five consumer

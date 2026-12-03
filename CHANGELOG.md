@@ -48,8 +48,11 @@
   22 minutes while the service caught up on a backlog. It now runs in steps of
   at most 10 seconds with a batch after each, continues after a restart, and
   leaves the database as before; see
-  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). New metrics show
-  a cleanup under way and how long the last one took.
+  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). On the same site
+  an hour's cleanup now takes about 30 seconds in 9 steps, and the lag in
+  those hours stays at its usual peak of about 35 to 40 seconds
+  ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New metrics
+  show a cleanup under way and how long the last one took.
 - **FortiGate offset after a failed batch.** A batch that recorded a new
   FortiGate UTC offset and then failed rolled the stored offset back but kept
   using the new one, so later records without an offset field could be counted

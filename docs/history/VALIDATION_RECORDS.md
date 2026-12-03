@@ -561,3 +561,54 @@ Not verified: the writer at the site's busiest hours (the samples above were
 14:50 to 16:40 UTC); how long the first batch after a restart takes on its own;
 a FortiGate offset change on live traffic; and a live site with footprints near
 their 8,192-session or 32 MiB limit.
+
+## Hourly prune in steps on the test installation, 2026-12-03
+
+`bf30a1c` on `codex/incremental-derive` runs the hourly prune in steps of at
+most 20,000 rows or 10 seconds, with a batch after each. It was installed as a
+release candidate at 20:30 UTC with `sudo ./install.sh --upgrade` on the same
+test installation, which by then had caught up with its logs.
+
+Checks on `bf30a1c`: Ruff, formatting and the repository check passed, 864
+unit tests passed (32 skipped that need Node.js or Git), line and branch
+coverage 86.42%. `tests/test_accounting_prune.py` keeps the earlier
+single-transaction prune as an oracle and compares every table after a pass in
+steps (12 random seeds, steps of a few rows, late deliveries, restarts and
+failures between steps, summary rows paged over more than 50 steps). With
+`tests/support/compare_engines.py --prune-between`, which runs one step after
+each batch and finishes the pass at the end, 8 scenarios against `ee2a263`
+(with `PRUNE_STEP_ROWS=37`) and 6 against the tail path turned off, up to 476
+steps a run, were all identical. Query plans read from a sidecar with the test
+database opened read-only showed every prune query searching an index (old sessions through
+`compact_events_stamp`, deliveries, skipped records and website links through
+their stamp indexes), with no table scan. An independent review found the
+summary deletes unbounded in one step and the pass bookkeeping wrong after a
+storage cleanup or a failed step; both were fixed with tests before the commit.
+
+The prune at 20:05 UTC, the last with the previous release candidate, removed
+53,827 ledger records of 23,970 sessions, 80,374 deliveries, 26,551 skipped
+records and 9,803 website links. The passes in steps removed:
+
+| Pass (UTC) | Ledger records | Sessions | Deliveries | Skipped | Links | Steps | Prune time | Longest step | Lag peak that hour |
+|---|---|---|---|---|---|---|---|---|---|
+| 21:30 | not counted | | | | | 9 | 36.7 s | 8.2 s | 0.59 min |
+| 22:30 | 46,227 | 18,918 | 71,094 | 24,869 | 7,362 | 9 | 28.5 s | 6.9 s | 0.59 min |
+| 23:30 | 45,634 | 18,682 | 69,445 | 23,818 | 7,828 | 9 | 30.2 s | 6.2 s | 0.69 min |
+
+The lag peaks are the hourly maximum of `fortilens_accounting_processing_lag_seconds`
+in Prometheus. With the previous release candidate the hours with a prune had
+peaked at 2.38, 1.78, 1.80 and 1.65 minutes (17:00 to 20:00 UTC). A read-only
+sidecar polled the stored pass, floor and last batch every 3 seconds: during
+each pass a batch was stored after every step, 3 to 6 seconds apart, with 13 to
+280 new records. The highest lag it read was at the first step of the 21:30
+and 23:30 passes (40 and 42 seconds): a pass starts when a poll is due and the
+lag is already near its 30-second peak. Otherwise the lag stayed at 7 to
+19 seconds during the passes. The
+batch right after each pass had a lag of 8 or 9 seconds. Between passes the
+lag peaked at about 35 seconds. No error or failed prune was logged, and the
+stored pass was cleared at the end of each.
+
+Not verified: a pass at the site's busiest hours (these removed evening hours
+of 30 November); a pass over a backlog of several hours; a step that fails on
+live traffic; and the legacy ledger, which still prunes in one transaction, on
+a live site.

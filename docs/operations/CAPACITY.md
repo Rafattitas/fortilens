@@ -137,8 +137,9 @@ before that batch ([Hourly pruning](#hourly-pruning)), and the batch was stored
 21 minutes after the restart. Most of that was most likely the prune: it
 removed about as much as the hourly prune two hours later, which kept the
 writer from storing a batch for 21 minutes without a restart. The batch's own
-time was not measured. `last_batch.derive` in the service state shows how many
-sessions each batch derived each way.
+time was not measured. Since then the prune runs in short steps, so it no
+longer holds back the first batch. `last_batch.derive` in the service state
+shows how many sessions each batch derived each way.
 
 Once that installation had caught up, its processing lag between prunes, after
 the first batch that followed each, stayed under 40 seconds (a mean of
@@ -147,21 +148,43 @@ the first batch that followed each, stayed under 40 seconds (a mean of
 ## Hourly pruning
 
 Every hour, and before the first batch after a restart, the accounting service
-removes the records that have left the ledger retention. It stores no new batch
-while it does, so processing lag grows by the prune's duration and then falls
-back. On the test installation above, a prune that removed one hour of old
-records took about 3 minutes, and no batch was stored for about 3.5; the lag
-peaked at 3.6 minutes and was back under 40 seconds within a minute.
+removes the records that have left the ledger retention: those older than the
+processing checkpoint less the ledger retention, as much log time as it
+processed since the previous pass, about an hour in normal operation. A pass
+runs in steps of at most 20,000 rows or 10 seconds, each its own transaction,
+and the service stores a batch after each step
+([pruning](../architecture/ACCOUNTING_ENGINE.md#pruning)). Processing lag
+therefore grows by one step at most, not by the whole pass, and the first batch
+after a restart waits for one step only.
 
-Each prune removes the records older than the processing checkpoint less the
-ledger retention: as much log time as the service processed since the previous
-successful prune, about an hour in normal operation. While the service catches
-up on a backlog, that is many hours: on the same installation, prunes that
-removed about 4.6 to 15.5 hours of old records kept the writer from storing a
-batch for 14 to 22 minutes (for the longer ones, including the first batch
-after the prune). In the 14-minute prune, py-spy samples put about 5 minutes in
-old session records, 3 in old deliveries, 2 in skipped records, 1 in website
-links and 2 in the remaining deletes and the commit.
+On the test installation above, three hourly passes in the evening each
+removed one hour of old records: about 46,000 ledger records of 19,000
+sessions, 70,000 deliveries, 24,000 skipped records and 7,500 website links,
+more than 160,000 rows. Each ran in 9 steps and spent 28 to 37 seconds pruning in
+all; the longest step took 6 to 8 seconds, and about 30 to 40 seconds after it
+began the pass was done. A batch was stored after every step, 3 to 6 seconds
+apart, with 13 to 280 new records each. Processing lag peaked at 35 to
+41 seconds in those hours, the level of the 30-second poll interval: the
+first step can add its few seconds to a lag that is already near its
+30-second peak. The prunes in the hours before, still one transaction, had
+raised it to 1.6 to 2.4 minutes.
+
+`fortilens_accounting_prune_seconds` and
+`fortilens_accounting_prune_longest_step_seconds` give the last pass's total
+and longest step, and `fortilens_accounting_prune_pending` is 1 while a pass is
+under way.
+
+Before passes ran in steps, a prune was one transaction and the writer stored
+no batch until it ended. On the same installation, the hourly prunes of about
+one hour of old records raised the lag to 1.6 to 2.4 minutes; one measured in
+detail took about 3 minutes, with no batch stored for about 3.5. While the
+service caught up on a backlog, prunes that removed about 4.6 to 15.5 hours of
+old records kept the writer from storing a batch for 14 to 22 minutes (for the
+longer ones, including the first batch after the prune). In the 14-minute
+prune, py-spy samples put about 5 minutes in old session records, 3 in old
+deliveries, 2 in skipped records, 1 in website links and 2 in the remaining
+deletes and the commit. A backlog pass now takes more steps, not longer ones;
+the total time of such a pass in steps was not measured.
 
 ## Loki memory
 
