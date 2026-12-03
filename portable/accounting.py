@@ -58,6 +58,9 @@ SITE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS session_site_stamp ON session_site(event_ns)",
 )
 SITE_DAYS = 90
+# Session links examined per statement when the ledger is pruned (see
+# Store._prune_site_links).
+SITE_LINK_PAGE = 512
 SITE_SOURCES = frozenset({"app-ctrl", "webfilter"})
 # People. A FortiGate that knows who signed in at an address (FSSO, for example
 # Active Directory polling) names that person in the `user` field of its traffic
@@ -3223,11 +3226,37 @@ class Store(StoreReports):
                 .isoformat()
             )
             self.db.execute("DELETE FROM site_daily WHERE day<?", (site_cutoff,))
-            self.db.execute(
-                "DELETE FROM session_site WHERE event_ns<? AND NOT "
-                + self.ledger.has_events_sql("session_site.session"),
-                (floor,),
-            )
+            self._prune_site_links(floor)
             self.db.execute("DELETE FROM quality WHERE day<?", (cutoff,))
             self.set_state("ledger_floor_ns", max(floor, self.state("ledger_floor_ns", 0)))
             self.set_state("summary_floor_day", cutoff)
+
+    def _prune_site_links(self, floor):
+        """Delete the session links older than `floor` whose session keeps no record.
+
+        A single DELETE that tests every old link calls the compact ledger's
+        session-key function, and a statement that calls a function can fail
+        halfway. SQLite therefore keeps a statement journal of every page that
+        DELETE changes, in its temporary directory: a 16 MiB tmpfs in the
+        container. A day of links on a busy site outgrew it, the whole prune
+        rolled back, and every retry failed the same way. The links are read in
+        pages instead, and the stale ones are deleted by row id, so each DELETE
+        calls no function and changes at most SITE_LINK_PAGE rows.
+        """
+        stale = "NOT " + self.ledger.has_events_sql("session_site.session")
+        after = (-1, -1)
+        while True:
+            page = self.db.execute(
+                "SELECT event_ns,rowid," + stale + " FROM session_site"
+                " WHERE event_ns<? AND (event_ns,rowid)>(?,?) ORDER BY event_ns,rowid LIMIT ?",
+                (floor, *after, SITE_LINK_PAGE),
+            ).fetchall()
+            if not page:
+                return
+            gone = [row[1] for row in page if row[2]]
+            if gone:
+                self.db.execute(
+                    "DELETE FROM session_site WHERE rowid IN (" + ",".join("?" * len(gone)) + ")",
+                    gone,
+                )
+            after = page[-1][:2]

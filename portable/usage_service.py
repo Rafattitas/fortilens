@@ -76,6 +76,8 @@ REPORT_RETRY_SECONDS = 600
 # Lines Loki stores after the poll has passed them (a restart, a retried push)
 # are found by comparing counts over recent windows and read again.
 LATE_SWEEP_SECONDS = 600
+# A failed hourly prune is tried again after this long, not before every batch.
+PRUNE_RETRY_SECONDS = 600
 LATE_WINDOW_SECONDS = 1800
 LATE_BUCKET_SECONDS = 300
 # Rules whose subject starts with a WAN line name.
@@ -2220,6 +2222,11 @@ class Engine:
                         last_prune = now
                     except Exception as exc:
                         log_failure("accounting_prune_failed", safe_error(exc))
+                        # Each attempt can run for minutes before it rolls back.
+                        # Retrying before every batch left almost no time to
+                        # read new records, so wait a while after this one
+                        # ended, not after it started.
+                        last_prune = time.time() - 3600 + PRUNE_RETRY_SECONDS
                 metadata_interval = (
                     3600
                     if self.store.inventory.get("interfaces")

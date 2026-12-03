@@ -41,6 +41,15 @@ class OneIteration:
         self.waits += 1
 
 
+class Iterations(OneIteration):
+    def __init__(self, count):
+        super().__init__()
+        self.count = count
+
+    def is_set(self):
+        return self.waits >= self.count
+
+
 class ServiceErrorTests(unittest.TestCase):
     def test_broken_service_log_handler_cannot_mask_the_original_failure(self):
         with patch.object(usage.LOGGER, "warning", side_effect=OSError(SECRET)):
@@ -179,6 +188,40 @@ class ServiceErrorTests(unittest.TestCase):
         self.assertIsNotNone(engine.last_attempt)
         self.assertNotIn(SECRET, "\n".join(logs.output))
         self.assertIn("accounting_failure_state_unavailable", "\n".join(logs.output))
+
+    def test_a_failed_prune_waits_before_it_is_tried_again(self):
+        store = Mock(config=CONFIG, inventory={"interfaces": [{"name": "port1"}]})
+        store.db = MagicMock()
+        store.state.side_effect = lambda key, *default: 1 if key == "checkpoint_ns" else None
+        moment = [10**9]
+        attempts = []
+
+        def slow_failure(*args):
+            # On the busy site an attempt ran for 16 minutes before it rolled back.
+            attempts.append(moment[0])
+            moment[0] += 960
+            raise sqlite3.OperationalError("database or disk is full")
+
+        def batch(now):
+            moment[0] += 60
+            return True
+
+        store.prune.side_effect = slow_failure
+        engine = usage.Engine(store)
+        engine.stop = Iterations(12)
+        engine.poll = Mock(side_effect=batch)
+        engine.refresh_inventory = Mock()
+        engine.reconcile_late = Mock(return_value=0)
+        engine.wan = Mock(return_value={})
+        clock = Mock()
+        clock.time.side_effect = lambda: moment[0]
+        with patch.object(usage, "time", clock), self.assertLogs(usage.LOGGER, level="WARNING"):
+            engine.run()
+        # The failed prune is tried again PRUNE_RETRY_SECONDS after it ended,
+        # with a batch a minute in between, not before every batch.
+        self.assertEqual(engine.poll.call_count, 12)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1] - (attempts[0] + 960), usage.PRUNE_RETRY_SECONDS)
 
     def test_public_template_and_authenticated_storage_errors_are_safe_http_errors(self):
         engine = self.engine()

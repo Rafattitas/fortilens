@@ -8,6 +8,7 @@ are synthetic.
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "portable"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -219,6 +220,32 @@ class WebsiteTests(unittest.TestCase):
         # An open session keeps its baseline record, and with it its link.
         store.prune("2027-01-17T00:00:00Z", ledger_days=3, summary_days=400)
         self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 1)
+
+    def test_old_links_are_deleted_a_page_at_a_time(self):
+        store = self.store()
+        records = []
+        for n in range(7):
+            closed = dict(sessionid=str(100 + n), srcport=str(4000 + n))
+            records += [utm("web.whatsapp.com", **closed), record(logid="0000000013", **closed)]
+        # This session stays open, so it keeps a baseline record and its link.
+        records += [utm("web.whatsapp.com"), record()]
+        store.ingest(records)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 8)
+        statements = []
+        store.db.set_trace_callback(statements.append)
+        with mock.patch.object(a, "SITE_LINK_PAGE", 3):
+            store.prune("2027-01-17T00:00:00Z", ledger_days=3, summary_days=400)
+        store.db.set_trace_callback(None)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 1)
+        # A DELETE that calls a function needs a statement journal of every page
+        # it changes, which outgrew the container's 16 MiB /tmp on a busy site.
+        deletes = [
+            s for s in statements if s.lstrip().upper().startswith("DELETE FROM SESSION_SITE")
+        ]
+        self.assertEqual(len(deletes), 3)
+        for statement in deletes:
+            self.assertNotIn("fortilens_session_key", statement)
+            self.assertLessEqual(len(statement.split("IN (", 1)[1].split(",")), 3)
 
 
 class CompactWebsiteTests(WebsiteTests):

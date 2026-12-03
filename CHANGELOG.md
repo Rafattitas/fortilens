@@ -36,6 +36,10 @@
   longer fit in 192 MiB, so it read them from disk again and again and spent
   about a quarter of its time waiting. The limit is now 512 MiB; see
   [accounting memory](docs/operations/CAPACITY.md#accounting-memory).
+- **Hourly cleanup.** When the accounting ledger's cleanup fails, it is tried
+  again after 10 minutes. It was tried again before every batch, and on a busy
+  site each attempt ran for minutes before it rolled back, so new records were
+  read further and further behind.
 - **Usage per line** on the Internet links page loads in the console and the
   report gateway. Both refused its route, so it worked only in the demo. A test
   now checks every route the report page calls.
@@ -104,7 +108,9 @@
   session is kept. The link expired with the record that named the site, so a
   later Application Control or Web Filter record for the same session counted
   its bytes for the site a second time, and later traffic of the session was
-  not counted for the site.
+  not counted for the site. Expired links are removed a page at a time:
+  removing them in one statement needed more temporary space than the
+  container has, so the hourly cleanup failed.
 - `install.sh --upgrade` keeps the accounting and syslog images of a stack
   adopted from the command line, which names them `:local`, and a failed
   upgrade or `--rollback-upgrade` returns to them. No copy was kept, so a
