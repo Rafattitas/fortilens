@@ -139,6 +139,19 @@ def coverage(store):
     }
 
 
+# How a writer that reports it derived sessions, summed over batches.
+DERIVE_COUNTS = ("tail", "full", "fallback", "footprints_built")
+
+
+def add_counts(total, counts):
+    """Add nested counts into total."""
+    for name, value in counts.items():
+        if isinstance(value, dict):
+            add_counts(total.setdefault(name, {}), value)
+        else:
+            total[name] = total.get(name, 0) + value
+
+
 class Appends:
     """Counts the session derivations an incremental path could take.
 
@@ -257,7 +270,8 @@ def count_batches(records, size):
 def feed(module, folder, inventory, args, setup, batches):
     """Ingest everything into a new store; prune and reopen as asked. Returns the
     snapshot, records and batches fed, seconds spent in ingest and prune, coverage
-    counts and a hash of every table after every --check-every batches."""
+    counts and a hash of every table after every --check-every batches. Coverage
+    also gives how the writer derived sessions, where it reports that."""
     path = Path(folder) / "usage.sqlite"
     appends = Appends(module)
 
@@ -266,6 +280,7 @@ def feed(module, folder, inventory, args, setup, batches):
 
     store = opened()
     results, checks, spent, count, number = [], [], 0.0, 0, 0
+    derive = {}
     try:
         for batch in setup():
             # Pre-aged history: fed first, untimed.
@@ -276,6 +291,8 @@ def feed(module, folder, inventory, args, setup, batches):
             results.append(json.dumps(store.ingest(batch, checkpoint=checkpoint), sort_keys=True))
             spent += time.perf_counter() - started
             appends.settle()
+            done = getattr(store, "last_derive", None) or {}
+            add_counts(derive, {k: v for k, v in done.items() if k in DERIVE_COUNTS})
             count, number = count + len(batch), number + 1
             if args.prune_every and number % args.prune_every == 0:
                 started = time.perf_counter()
@@ -291,6 +308,8 @@ def feed(module, folder, inventory, args, setup, batches):
                 # fact, so the end state alone would not show it.
                 checks.append(short_hash(json.dumps(snapshot(store, ()), sort_keys=True)))
         found = {**coverage(store), "derivations": appends.counts}
+        if derive:
+            found["derive"] = derive
         return snapshot(store, results), count, number, spent, found, checks
     finally:
         store.close()

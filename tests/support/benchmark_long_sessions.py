@@ -574,13 +574,9 @@ def run(module, directory, model, args, counts):
                     "written_bytes": io_delta(before, after, "write_bytes"),
                     "peak_rss_mib": peak_rss_mib(),
                 }
-                # How the writer derived the sessions, where it reports it, and
-                # the memory its kept session footprints take.
+                # How the writer derived the sessions, where it reports it.
                 if getattr(store, "last_derive", None) is not None:
                     row["derive"] = store.last_derive
-                    prints = store._footprints or {}
-                    row["footprints"] = len(prints)
-                    row["footprint_kib"] = round(sum(map(len, prints.values())) / 1024)
                 rows.append(row)
                 print(json.dumps(row), flush=True)
         store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
