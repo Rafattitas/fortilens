@@ -84,6 +84,48 @@ the limit is too small for the database. Raise `mem_limit` in the
 installation's `compose.yaml` and recreate the service, or Apply from the
 console if the limit is still the earlier default.
 
+## Long-lived sessions
+
+A connection that stays open, such as a push-notification channel, logs an
+interim record every few minutes for hours, and each record's bytes depend on
+the session's earlier records. Until this release, a batch that added a record
+to a session derived every retained record of that session again. So the
+writer's work grew with the age of the site's long-lived connections, not with
+its record rate, and its lag could keep growing at a steady record rate. Now a
+session with at least 16 retained records whose new records sort after its old
+ones has only the new records derived, from a footprint kept in memory; results
+are unchanged ([details](../architecture/ACCOUNTING_ENGINE.md#long-lived-sessions)).
+
+Measured with `tests/support/benchmark_long_sessions.py --long-sessions 200
+--short-sessions 600 --windows 6` and `--age-events` 100 to 900, inside a
+container with the service's limits (0.5 CPU, 512 MiB): about 1,000 new records
+in each 120-second batch.
+
+| Records per long session | Median batch, earlier release | Median batch, this release |
+|---|---|---|
+| 100 | 3.2 s | 0.62 s |
+| 200 | 5.5 s | 0.72 s |
+| 400 | 10.6 s | 0.70 s |
+| 700 | 20.0 s | 0.93 s |
+| 900 | 26.0 s | 0.84 s |
+
+Stored facts read again per new record fell from 17–150 to about 0.01. At the
+size of a busy site (`--long-sessions 780 --age-events 100,200,400,700,900
+--short-sessions 2300 --websites`: about 3,900 new records a batch), a batch
+took a median 3.7 s under the same limits, and the 780 footprints held 4.4 MiB.
+Footprints are limited to 8,192 sessions and 32 MiB.
+
+`tests/support/compare_engines.py` compared every table and ingest result with
+the earlier release after every batch, in 14 scenarios with pruning, reopening,
+websites, both storage formats, evicted or oversized footprints and the new
+path turned off: all identical, with up to 4,747 sessions derived the new way
+in one run.
+
+The footprints exist only in memory. After a restart each session is derived in
+full once more, so the first batches after a restart take as long as before.
+`last_batch.derive` in the service state shows how many sessions each batch
+derived each way.
+
 ## Loki memory
 
 Loki may use up to 2 GiB of memory (Compose `mem_limit`). Its Go runtime starts

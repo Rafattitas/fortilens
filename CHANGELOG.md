@@ -32,6 +32,20 @@
 
 ### Fixed
 
+- **Accounting lag from long-lived connections.** Each batch derived every
+  affected session again from its first record. Connections that stay open for
+  a day and log every few minutes made that work grow with their age, so on a
+  busy site processing fell an hour or more behind during working hours. Such
+  a session's new records are now derived alone, from a footprint kept in
+  memory, with the same facts, summary rows and totals; see
+  [long-lived sessions](docs/architecture/ACCOUNTING_ENGINE.md#long-lived-sessions).
+  In a benchmark with sessions of 900 records, a batch took 26 s before and
+  under 1 s now ([measurements](docs/operations/CAPACITY.md#long-lived-sessions)).
+  The first batches after a restart still derive in full.
+- **FortiGate offset after a failed batch.** A batch that recorded a new
+  FortiGate UTC offset and then failed rolled the stored offset back but kept
+  using the new one, so later records without an offset field could be counted
+  on the wrong day. The stored offset is now read again after a failed batch.
 - **Accounting memory.** On a busy site the ledger pages the writer looks up no
   longer fit in 192 MiB, so it read them from disk again and again and spent
   about a quarter of its time waiting. The limit is now 512 MiB; see

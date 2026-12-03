@@ -201,6 +201,16 @@ clock difference as `clock_offset`. The endpoints are described in the
 [Diagnostics reference](../operations/DIAGNOSTICS.md). The reader is still
 single: concurrent long custom ranges take turns.
 
+The writer derives only the new records of a long session, from a footprint
+kept in memory, when every condition in
+[long-lived sessions](../architecture/ACCOUNTING_ENGINE.md#long-lived-sessions)
+holds, and the whole session otherwise. The full derivation stays the reference:
+`tests/support/compare_engines.py` against a base worktree, with and without
+`--new-set TAIL_MIN_EVENTS=None`, must find every table identical (compact facts
+are compared by event, since their row ids may differ), and
+`tests/test_accounting_incremental*.py` must pass. Measured effects are in
+[CAPACITY.md](../operations/CAPACITY.md#long-lived-sessions).
+
 Managed Devices and Reports are distinct presentations of the same received
 accounting evidence. Devices focuses on the searchable/paginated endpoint
 table and per-device history. Reports shows period totals, a top-five consumer
