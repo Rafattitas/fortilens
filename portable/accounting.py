@@ -171,8 +171,10 @@ LONG_SESSION_FLAG = "long_session_partly_recomputed"
 # footprint in memory, so its next records are derived alone (the tail path)
 # instead of the whole session again. None derives every session in full.
 TAIL_MIN_EVENTS = 16
-# Footprints kept, least recently used dropped first; each is a few kilobytes.
+# Footprints kept, least recently used dropped first, and their total size.
+# Each is a few kilobytes: about 6 KiB for a long session on a busy site.
 FOOTPRINT_LIMIT = 8192
+FOOTPRINT_BYTES = 32 * 1024**2
 # A session touching more summary rows, or with more label entries to replay,
 # keeps no footprint and is always derived in full.
 FOOTPRINT_MAX_ROWS = 64
@@ -3012,6 +3014,7 @@ class Store(StoreReports):
             "fallback": {},
             "footprints_built": 0,
             "footprints_held": 0,
+            "footprint_bytes": 0,
         }
         try:
             self._ingest(normalized, rejected, checkpoint, scope, added, counts)
@@ -3024,10 +3027,13 @@ class Store(StoreReports):
         for session, footprint in self._staged.items():
             self._footprints[session] = footprint
             self._footprints.move_to_end(session)
-        while len(self._footprints) > FOOTPRINT_LIMIT:
-            self._footprints.popitem(last=False)
+        held = self._footprints
+        size = sum(map(len, held.values()))
+        while held and (len(held) > FOOTPRINT_LIMIT or size > FOOTPRINT_BYTES):
+            size -= len(held.popitem(last=False)[1])
         self._staged = None
-        self.last_derive["footprints_held"] = len(self._footprints)
+        self.last_derive["footprints_held"] = len(held)
+        self.last_derive["footprint_bytes"] = size
         # Committed: application names written by this batch need no rewrite.
         if getattr(self, "_catalog_pending", None):
             self._catalog_seen.update(self._catalog_pending)
