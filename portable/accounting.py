@@ -4,7 +4,7 @@ Raw logs remain in Loki. This module stores only allowlisted accounting fields.
 Traffic completeness and exact packet-time allocation are never inferred.
 """
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import date as calendar_date, datetime, timedelta, timezone, tzinfo
 from contextlib import contextmanager
 import functools
@@ -167,6 +167,22 @@ RECLAIM_RESERVE_BYTES = 256 * 1024**2
 # A session with more retained events derives only its newest ones again.
 SESSION_EVENTS_LIMIT = 10000
 LONG_SESSION_FLAG = "long_session_partly_recomputed"
+# A session derived in full with at least this many retained events keeps a
+# footprint in memory, so its next records are derived alone (the tail path)
+# instead of the whole session again. None derives every session in full.
+TAIL_MIN_EVENTS = 16
+# Footprints kept, least recently used dropped first; each is a few kilobytes.
+FOOTPRINT_LIMIT = 8192
+# A session touching more summary rows, or with more label entries to replay,
+# keeps no footprint and is always derived in full.
+FOOTPRINT_MAX_ROWS = 64
+FOOTPRINT_MAX_RUNS = 16
+# The summary tables a session's facts are counted in.
+SHADOW_TABLES = ("quality", "daily", "app_daily", "site_daily", "person_daily")
+# The labels a device profile or its person is taken from.
+STUB_LABELS = (*PROFILE_LABELS, "user", "unauthuser")
+DAILY_REPRESENTATIVE = ("event_ns", "hostname", "ip", "mac", "source_interface", "identity_kind")
+APP_REPRESENTATIVE = ("event_ns", "hostname", "ip", "mac", "identity_kind")
 
 
 class ReportTooLarge(Exception):
@@ -2212,6 +2228,14 @@ class Store(StoreReports):
     }
 
     _websites_since = None
+    # Tail-path state of the writer (see _derive_tail). Class defaults, because
+    # readers are created without __init__ and never ingest.
+    _footprints = None  # session -> footprint text, for committed batches only
+    _staged = None  # footprints of the batch being ingested
+    _data_version = None
+    _zone_seen = None
+    # How the last ingest derived its sessions; written to the service's last_batch.
+    last_derive = None
     _ROW_KEYS = {
         "daily": ("day", "device", "vlan"),
         "app_daily": ("day", "device", "vlan", "app", "category"),
@@ -2551,7 +2575,13 @@ class Store(StoreReports):
         again, from a baseline anchor made of the last older event, as pruning
         does, so one long session never stops ingestion. Their facts are
         flagged; a new record older than the cut is kept but not counted.
+
+        A session derived here in full, without a cut, leaves a footprint for
+        the tail path once it has TAIL_MIN_EVENTS events (see _derive_tail).
         """
+        if self._footprints:
+            self._footprints.pop(session, None)
+        self._count("full")
         cut = self.ledger.stamp_before_newest(session, SESSION_EVENTS_LIMIT)
         rows = self.ledger.session_events(session, limit=SESSION_EVENTS_LIMIT + 1, after=cut)
         events, anchor = rows, None
@@ -2578,7 +2608,9 @@ class Store(StoreReports):
             self._site_rollup(old, site_before, -1)
             self._person_rollup(old, labels.get(old["uid"], {}), -1)
         self.ledger.delete_session_facts(session, after=cut)
-        for fact in derive_session(events, self.inventory, self.config):
+        fold = {}
+        facts = derive_session(events, self.inventory, self.config, end=fold)
+        for fact in facts:
             if anchor is not None:
                 if fact["uid"] == anchor["uid"]:
                     continue
@@ -2588,6 +2620,352 @@ class Store(StoreReports):
             self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
             self._site_rollup(fact, site_now, 1)
             self._person_rollup(fact, labels.get(fact["uid"], {}), 1)
+        if (
+            cut is None
+            and TAIL_MIN_EVENTS is not None
+            and self._staged is not None
+            and len(rows) >= TAIL_MIN_EVENTS
+            and all(row.get("network_evidence") for row in rows)
+        ):
+            # Only from every retained event and no cut, so the footprint's
+            # event count is exact and its facts are all the session's facts.
+            footprint = self._footprint(None, facts, labels, site_now, fold)
+            if footprint is not None:
+                self._staged[session] = footprint
+                self._count("footprints_built")
+
+    # The tail path.
+    #
+    # Deriving a session in full takes its stored facts back out of the summary
+    # rows, deletes them, derives every event again and adds the facts back. For
+    # a long-lived connection that logs every few minutes, that repeats work
+    # growing with its age on every batch. When every new event of a session
+    # sorts after all its retained ones, the old facts come out of the
+    # derivation unchanged (derive_session is a left fold over events in time
+    # order), so only the new events need deriving. What taking the old facts
+    # out and adding them back does to the summary rows is computed in closed
+    # form from the session's footprint: the summary rows its facts alone would
+    # make ("shadow rows") and the few label side effects that can fire again.
+    # The result is the same stored rows, facts and state as the full path,
+    # except that old facts keep their row ids. Whenever a condition for that
+    # does not hold, the session is derived in full, which also rebuilds its
+    # footprint. Footprints live only in memory and only for committed batches.
+
+    def _count(self, name, reason=None):
+        counts = self.last_derive
+        if counts is None:
+            return
+        if reason is None:
+            counts[name] += 1
+        else:
+            counts[name][reason] = counts[name].get(reason, 0) + 1
+
+    def _check_footprints(self):
+        """Forget every footprint when another connection changed the database."""
+        version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._data_version:
+            if self._footprints:
+                self._footprints.clear()
+            self._data_version = version
+
+    def _scratch_rollups(self, seed, facts, labels, site):
+        """The summary rows `facts` alone make, folded onto the rows in `seed`.
+
+        The facts are counted by the same rollup steps as a real batch, in a
+        detached batch that reads no stored row and no state, so the result is
+        exactly what the session's facts would build on their own.
+        """
+        saved = self._batch
+        batch = {table: {} for table in (*SHADOW_TABLES, "device_profile")}
+        batch.update(
+            dirty=set(),
+            first=-1,
+            people_first=-1,
+            sites={},
+            sites_before={},
+            catalog={},
+            detached=True,
+        )
+        for table, key, value in seed:
+            batch[table][key] = value
+        self._batch = batch
+        try:
+            for fact in facts:
+                own = labels.get(fact["uid"], {})
+                self._rollup(fact, 1)
+                self._app_rollup(fact, own, 1)
+                self._site_rollup(fact, site, 1)
+                self._person_rollup(fact, own, 1)
+        finally:
+            self._batch = saved
+        return [
+            (table, key, value)
+            for table in SHADOW_TABLES
+            for key, value in batch[table].items()
+            if value is not None
+        ]
+
+    def _footprint(self, base, facts, labels, site, fold):
+        """A session's footprint, as compact JSON text, or None when too large.
+
+        `base` is the parsed footprint the facts extend, or None for a session
+        derived in full. Shadow rows are folded only from derived facts: their
+        key order, which a row created from a fact copies, is part of the
+        stored text, and decoded facts order their keys differently.
+        """
+        if base is None:
+            base = {
+                "events": 0,
+                "last_stamp": None,
+                "rows": [],
+                "ties": {},
+                "catalog": {},
+                "labelled": None,
+                "named": None,
+                "profile": {},
+                "person": {},
+            }
+        seed = [(table, tuple(key), value) for table, key, value in base["rows"]]
+        latest = {json.dumps(list(key)): v["event_ns"] for t, key, v in seed if t == "app_daily"}
+        rows = self._scratch_rollups(seed, facts, labels, site)
+        ties, catalog = base["ties"], base["catalog"]
+        labelled, named = base["labelled"], base["named"]
+        groups = {"profile": base["profile"], "person": base["person"]}
+        for index, fact in enumerate(facts, base["events"]):
+            if fact["classification"] != "INTERNET":
+                continue
+            own, stamp, device = labels.get(fact["uid"], {}), fact["event_ns"], fact["device_id"]
+            # An application row takes the risk of its newest facts, last one first.
+            name = json.dumps(
+                [
+                    fact["day"],
+                    device,
+                    fact["vlan"]["key"],
+                    own.get("app", ""),
+                    own.get("appcat", ""),
+                ]
+            )
+            if name not in latest or stamp > latest[name]:
+                latest[name] = stamp
+                ties[name] = [own["apprisk"]] if "apprisk" in own else []
+            elif stamp == latest[name] and "apprisk" in own:
+                ties[name] = [own["apprisk"]]
+            person = person_name(own)
+            if person is not None:
+                named = stamp if named is None else min(named, stamp)
+            if not own:
+                continue
+            labelled = stamp if labelled is None else min(labelled, stamp)
+            entry = catalog_entry(own)
+            if entry is not None:
+                runs = catalog.setdefault(own["appid"], [])
+                if not runs or runs[-1] != entry:
+                    runs.append(entry)
+            stub = [
+                index,
+                {"device_id": device, "identity_kind": fact["identity_kind"], "event_ns": stamp},
+                {key: own[key] for key in STUB_LABELS if key in own},
+            ]
+            for group, fires in (
+                ("profile", any(own.get(key) for key in PROFILE_LABELS)),
+                ("person", person is not None and fact["identity_kind"] == "MAC"),
+            ):
+                held = groups[group].get(device)
+                if not fires:
+                    continue
+                if held is None or stamp > held[0]:
+                    groups[group][device] = [stamp, [stub]]
+                elif stamp == held[0]:
+                    held[1].append(stub)
+        stubs = sum(len(held[1]) for group in groups.values() for held in group.values())
+        if (
+            len(rows) > FOOTPRINT_MAX_ROWS
+            or sum(len(runs) for runs in catalog.values()) > FOOTPRINT_MAX_RUNS
+            or stubs > FOOTPRINT_MAX_RUNS
+        ):
+            return None
+        stamps = [fact["event_ns"] for fact in facts]
+        if base["last_stamp"] is not None:
+            stamps.append(base["last_stamp"])
+        return json.dumps(
+            {
+                "v": 1,
+                "events": base["events"] + len(facts),
+                "last_stamp": max(stamps),
+                "fold": fold,
+                "site": site,
+                "since": self._websites_since,
+                "rows": [[table, list(key), value] for table, key, value in rows],
+                "ties": ties,
+                "catalog": catalog,
+                "labelled": labelled,
+                "named": named,
+                "profile": groups["profile"],
+                "person": groups["person"],
+            },
+            separators=(",", ":"),
+        )
+
+    def _counted_rows_consistent(self, footprint, shadows):
+        """True when the closed form equals taking the facts out and adding them back.
+
+        Each summary row must still hold at least the session's records. A row
+        shared with other sessions must keep every flag count the session adds,
+        and an application row must not be older than the session's newest fact
+        in it. Each device profile must already be at least as new as the
+        session's labels. Rows are read as this batch sees them; nothing is written.
+        """
+        for table, key, shadow in shadows:
+            row = self._row(table, key)
+            if table == "quality":
+                if row is None or row[0] < shadow[0]:
+                    return False
+                continue
+            if row is None or row["records"] < shadow["records"]:
+                return False
+            if row["records"] == shadow["records"]:
+                continue
+            if table == "daily" and any(
+                row["flag_counts"].get(flag, 0) < count
+                for flag, count in shadow["flag_counts"].items()
+            ):
+                return False
+            if table == "app_daily" and row["event_ns"] < shadow["event_ns"]:
+                return False
+        for group, field in (("profile", "event_ns"), ("person", "person_ns")):
+            for device, (stamp, _) in footprint[group].items():
+                if (self._row("device_profile", (device,)) or {}).get(field, -1) < stamp:
+                    return False
+        return True
+
+    def _replay_counted(self, footprint, shadows):
+        """Apply what taking the session's counted facts out and back in does.
+
+        Taking a row's `k` facts out and adding them back in event order leaves
+        its counts and bytes as they are. A row holding only those facts is
+        deleted and built again, which is exactly the shadow row. Otherwise the
+        earliest times take the minimum, a flag count reaching zero moves to the
+        end, the newest facts' identifiers are copied again, and an application
+        row takes the risk of its newest facts. The label side effects are the
+        ones a fact at the latest stamp, or the earliest, can still cause.
+        """
+        for table, key, shadow in shadows:
+            row = self._row(table, key)
+            if table == "quality":
+                value = (
+                    shadow
+                    if row[0] == shadow[0]
+                    else [row[0], min(row[1], shadow[1]), max(row[2], shadow[2])]
+                )
+                if value != row:
+                    self._put(table, key, value)
+                continue
+            if row["records"] == shadow["records"]:
+                value = shadow
+            else:
+                value = json.loads(json.dumps(row))
+                if table == "daily":
+                    counts = {
+                        flag: count - shadow["flag_counts"].get(flag, 0)
+                        for flag, count in row["flag_counts"].items()
+                    }
+                    counts = {flag: count for flag, count in counts.items() if count}
+                    for flag, count in shadow["flag_counts"].items():
+                        counts[flag] = counts.get(flag, 0) + count
+                    value["flag_counts"] = counts
+                    value["first_event_ns"] = min(
+                        row.get("first_event_ns", shadow["first_event_ns"]),
+                        shadow["first_event_ns"],
+                    )
+                    if shadow["event_ns"] >= row["event_ns"]:
+                        for column in DAILY_REPRESENTATIVE:
+                            value[column] = shadow[column]
+                elif table == "app_daily":
+                    if "first_event_ns" in value:
+                        value["first_event_ns"] = min(
+                            value["first_event_ns"], shadow["first_event_ns"]
+                        )
+                    if shadow["event_ns"] == row["event_ns"]:
+                        for column in APP_REPRESENTATIVE:
+                            value[column] = shadow[column]
+                        tie = footprint["ties"].get(json.dumps(list(key)), [])
+                        if tie:
+                            value["risk"] = tie[0]
+                else:
+                    value["first_event_ns"] = min(value["first_event_ns"], shadow["first_event_ns"])
+                    value["event_ns"] = max(value["event_ns"], shadow["event_ns"])
+            if json.dumps(value) != json.dumps(row):
+                self._put(table, key, value)
+        for appid, runs in footprint["catalog"].items():
+            for entry in runs:
+                self._remember_app(appid, entry)
+        if footprint["labelled"] is not None:
+            self._remember_first(footprint["labelled"])
+        stubs = {}
+        for group in ("profile", "person"):
+            for _, held in footprint[group].values():
+                for index, fact, own in held:
+                    stubs[index] = (fact, own)
+        for index in sorted(stubs):
+            self._remember_profile(*stubs[index])
+        if footprint["named"] is not None:
+            self._note_people_first(footprint["named"])
+
+    def _derive_tail(self, session, added):
+        """Derive only the session's new events from its footprint; False if it cannot.
+
+        False leaves everything as it was, and the caller derives the session
+        in full. The footprint is used up either way: a session derived here
+        stages an extended one, which becomes current when the batch commits.
+        """
+        if TAIL_MIN_EVENTS is None or self._staged is None:
+            return False
+        text = self._footprints.pop(session, None) if self._footprints else None
+        if text is None:
+            self._count("fallback", "no_footprint")
+            return False
+        footprint = json.loads(text)
+        if session in self._batch["sites_before"]:
+            self._count("fallback", "site_link")
+            return False
+        if not added or min(added) <= footprint["last_stamp"]:
+            self._count("fallback", "not_append")
+            return False
+        if footprint["events"] + len(added) > SESSION_EVENTS_LIMIT:
+            self._count("fallback", "limit")
+            return False
+        site = self._session_site(session) if self._websites_since is not None else None
+        if site != footprint["site"] or self._websites_since != footprint["since"]:
+            self._count("fallback", "site_link")
+            return False
+        rows = self.ledger.session_events(
+            session, limit=len(added) + 1, after=footprint["last_stamp"]
+        )
+        if sorted(row["event_ns"] for row in rows) != sorted(added) or not all(
+            row.get("network_evidence") for row in rows
+        ):
+            self._count("fallback", "readback")
+            return False
+        shadows = [(table, tuple(key), value) for table, key, value in footprint["rows"]]
+        if not self._counted_rows_consistent(footprint, shadows):
+            self._count("fallback", "precheck")
+            return False
+        self._replay_counted(footprint, shadows)
+        labels = {row["uid"]: row.get("meta") or {} for row in rows}
+        fold = {}
+        facts = derive_session(rows, self.inventory, self.config, start=footprint["fold"], end=fold)
+        for fact in facts:
+            self.ledger.insert_fact(fact, session)
+            self._rollup(fact, 1)
+            self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
+            self._site_rollup(fact, site, 1)
+            self._person_rollup(fact, labels.get(fact["uid"], {}), 1)
+        # A fresh parse: the batch may now hold the shadow rows used above.
+        extended = self._footprint(json.loads(text), facts, labels, site, fold)
+        if extended is not None:
+            self._staged[session] = extended
+        self._count("tail")
+        return True
 
     def ingest(self, records, *, checkpoint=None):
         if len(records) > 30000:
@@ -2600,8 +2978,8 @@ class Store(StoreReports):
                 )
             except (ValueError, TypeError, KeyError):
                 rejected.append(digest([self.config.get("source_id"), record]))
-        affected, inserted, repeated, singletons = set(), 0, 0, 0
         added = defaultdict(list)  # times of the events this batch adds, per session
+        counts = {}
         # New records from the configured FortiGate and VDOM, and from any other.
         scope = {
             "in_scope_records": 0,
@@ -2609,8 +2987,54 @@ class Store(StoreReports):
             "last_in_scope_ns": None,
             "last_unscoped": None,
         }
+        if self._footprints is None:
+            self._footprints = OrderedDict()
+        self._check_footprints()
+        self._staged = {}
+        self.last_derive = {
+            "tail": 0,
+            "full": 0,
+            "fallback": {},
+            "footprints_built": 0,
+            "footprints_held": 0,
+        }
+        try:
+            self._ingest(normalized, rejected, checkpoint, scope, added, counts)
+        except BaseException:
+            # A failed batch rolls back; footprints may describe what it wrote.
+            self._footprints.clear()
+            self._staged = None
+            raise
+        # Committed: the footprints this batch made describe the stored rows now.
+        for session, footprint in self._staged.items():
+            self._footprints[session] = footprint
+            self._footprints.move_to_end(session)
+        while len(self._footprints) > FOOTPRINT_LIMIT:
+            self._footprints.popitem(last=False)
+        self._staged = None
+        self.last_derive["footprints_held"] = len(self._footprints)
+        # Committed: application names written by this batch need no rewrite.
+        if getattr(self, "_catalog_pending", None):
+            self._catalog_seen.update(self._catalog_pending)
+            self._catalog_pending = {}
+        return {
+            "new_events": counts["inserted"],
+            "new_replay_candidates": counts["repeated"],
+            "rejected_input_records": len(rejected),
+            "affected_sessions": counts["affected"] + counts["singletons"],
+            **scope,
+        }
+
+    def _ingest(self, normalized, rejected, checkpoint, scope, added, counts):
+        """One batch's transaction; `scope` and `counts` receive its results."""
+        affected, inserted, repeated, singletons = set(), 0, 0, 0
         with self.db, self.ledger.write_unit(), self._rollup_batch():
             self._follow_fortigate_clock(normalized)
+            zone = self.state("zone_timeline")
+            if zone != self._zone_seen:
+                # Facts' days follow the zone; footprints made before the change do not.
+                self._footprints.clear()
+                self._zone_seen = zone
             maximum = self.delivery_max()
             self._websites_since = (
                 self.state("websites_since_ns") if self.websites_enabled else None
@@ -2705,23 +3129,17 @@ class Store(StoreReports):
             # Sorted: a set's order varies between processes, and the first fact of a
             # daily row supplies its representative identifiers.
             for session in sorted(affected):
-                self._derive_again(session, added.get(session, ()))
+                new = added.get(session, ())
+                if not self._derive_tail(session, new):
+                    self._derive_again(session, new)
             self._flush_rollups()
             self.set_state("replay_candidates", self.state("replay_candidates", 0) + repeated)
             self.set_state("delivery_max_ns", maximum)
             if checkpoint is not None:
                 self.set_state("checkpoint_ns", checkpoint)
-        # Committed: application names written by this batch need no rewrite.
-        if getattr(self, "_catalog_pending", None):
-            self._catalog_seen.update(self._catalog_pending)
-            self._catalog_pending = {}
-        return {
-            "new_events": inserted,
-            "new_replay_candidates": repeated,
-            "rejected_input_records": len(rejected),
-            "affected_sessions": len(affected) + singletons,
-            **scope,
-        }
+        counts.update(
+            inserted=inserted, repeated=repeated, affected=len(affected), singletons=singletons
+        )
 
     def prune(self, now, ledger_days=3, summary_days=400):
         if not 1 <= ledger_days <= 365 or not ledger_days <= summary_days <= 3650:
@@ -2729,9 +3147,14 @@ class Store(StoreReports):
                 "Ledger retention must cover at least one day; summary retention must cover the ledger"
             )
         floor = timestamp_ns(now) - ledger_days * 86400 * NS
+        self._check_footprints()
         with self.db, self.ledger.write_unit():
             sessions = self.ledger.sessions_before(floor)
             for session in sessions:
+                # Pruning rewrites this session's events and facts; its next
+                # batch derives it in full again. Dropping is safe on rollback too.
+                if self._footprints:
+                    self._footprints.pop(session, None)
                 same_stamp = self.ledger.latest_session_events_before(session, floor)
                 last = max(same_stamp, key=lambda row: event_order(row[1]))
                 event = last[1]
