@@ -3609,6 +3609,9 @@ async function loadWebsites() {
     if (state.period === 'recent') {
       state.sitesReport = null;
       clearWebsites();
+      // Nothing is shown; the title names the chosen website, which Clear drops.
+      $('sites-title').textContent = s.site || 'Websites';
+      $('sites-clear').hidden = !s.site;
       $('sites-empty').hidden = true;
       $('sites-note').hidden = false;
       $('sites-note').textContent =
@@ -3719,7 +3722,8 @@ function renderWebsites(r) {
       ' websites' +
       (r.truncated ? '; only the largest ' + number(r.sites.length) + ' are listed' : '')
     : '';
-  $('sites-clear').hidden = !s.site;
+  // Clear is offered for what is chosen and for what is shown.
+  $('sites-clear').hidden = !s.site && !named;
   $('sites-title').textContent = named || 'Websites';
   $('sites-devices-block').hidden = !named;
   $('sites-devices-title').textContent = named ? 'Devices that used ' + named : 'Devices';
@@ -3768,6 +3772,9 @@ async function loadPeople() {
     if (state.period === 'recent') {
       state.peopleReport = null;
       clearPeople();
+      // Nothing is shown; the title names the chosen person, which Clear drops.
+      $('people-title').textContent = s.person || 'People';
+      $('people-clear').hidden = !s.person;
       $('people-empty').hidden = true;
       $('people-note').hidden = false;
       $('people-note').textContent =
@@ -3890,7 +3897,7 @@ function renderPeople(r) {
       ' people' +
       (r.truncated ? '; only the largest ' + number(r.people.length) + ' are listed' : '')
     : '';
-  $('people-clear').hidden = !s.person;
+  $('people-clear').hidden = !s.person && !named;
   $('people-title').textContent = named || 'People';
   $('people-devices-block').hidden = !named;
   $('people-devices-title').textContent = named ? 'Devices used by ' + named : 'Devices';

@@ -140,7 +140,7 @@ LIVE_CACHE_SECONDS = 5
 # At most this long behind another Live read (two FortiView reads and a counter sample).
 LIVE_WAIT_SECONDS = 20
 # A shared reading older than this is no longer live: busy instead, so the
-# heavy-device alert never acts on a reading from before a FortiGate outage.
+# heavy-device alert never acts on a reading more than a minute old.
 LIVE_SHARE_SECONDS = 60
 
 
@@ -1960,6 +1960,9 @@ class Engine:
 
     def alert_step(self, now=None):
         """Evaluate every alert once and send what is due. Collection failures leave alerts unknown."""
+        # The steps before the Live read can block on Prometheus, Loki or the
+        # FortiGate; the Live reading's age must count that time too.
+        started = time.monotonic()
         now = time.time() if now is None else now
         c = self.notification_settings()
         zone = self.store.zone()
@@ -2031,7 +2034,7 @@ class Engine:
                     if a["rule"] == "heavy_device"
                 }
                 try:
-                    live = self.live(now)
+                    live = self.live(now + (time.monotonic() - started))
                 except (ServiceError, OSError, ValueError, sqlite3.Error):
                     live = None
                 signals += notifications.device_signals(live, self.config, heavy)

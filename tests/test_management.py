@@ -26,6 +26,7 @@ try:
     from management.common import Problem, atomic, load, setup
     from management.configuration import Configuration
     from management.models import Settings, Change
+    from management.plans import PLANS_KEPT
     from management.runtime import Docker, Operations, enabled_services, fortigate
 except ImportError:
     raise unittest.SkipTest(
@@ -1838,6 +1839,425 @@ class ManagementTests(unittest.TestCase):
         login["notifications"]["email"]["user"] = "alerts"
         self.c.save({"revision": self.c.view()["revision"], "settings": login})
         self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+
+    def mail_draft(self, host, user, password=None, token=None):
+        view = self.c.view()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["email"].update(
+            enabled=True, host=host, user=user, sender="a@example.com", to=["b@example.com"]
+        )
+        body = {"revision": view["revision"], "settings": settings}
+        if password:
+            body["smtp_password"] = password
+        if token:
+            body.update(api_token=token, replace_token=True)
+        return self.c.save(body)
+
+    def test_a_stored_mail_password_is_not_kept_for_another_server(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "mail-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "mail-secret")
+        # Another server without a login is applied: the stored password was not
+        # entered for it, so it does not stay to be sent there later.
+        moved = self.apply(self.mail_draft("smtp.example.net", ""))
+        self.assertEqual(moved["status"], "complete", moved)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+        self.mail_draft("smtp.example.net", "alerts")
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+        # Rolled back, the first server and its password are restored together.
+        self.assertEqual(self.rollback(moved["plan_id"])["status"], "complete")
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "mail-secret")
+
+    def test_a_kept_mail_password_of_a_later_plan_is_not_bound_to_the_first_install(self):
+        self.save()
+        first = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(first["status"], "complete", first)
+        self.assertEqual(self.rollback(first["plan_id"])["status"], "complete")
+        self.assertIn("retained", self.c.state())
+        later = self.apply(self.mail_draft("smtp.example.org", "alerts", "other-secret"))
+        self.assertEqual(later["status"], "complete", later)
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        # The later plan created the alert secrets file; it is kept with its password.
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "other-secret")
+        # The kept binding is still the first install's; the mail password is the
+        # later plan's, entered for that plan's server.
+        state = self.c.state()
+        self.assertEqual(state["retained"]["notifications"]["email"]["host"], "smtp.example.com")
+        self.assertEqual(state["mail_for"], ["smtp.example.org", 587])
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+
+    def test_a_rolled_back_plan_s_new_mail_password_is_not_bound_to_the_restored_server(self):
+        self.save()
+        first = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(first["status"], "complete", first)
+        later = self.apply(self.mail_draft("smtp.example.org", "alerts", "other-secret"))
+        self.assertEqual(later["status"], "complete", later)
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        self.assertEqual(
+            self.c.state()["applied"]["notifications"]["email"]["host"], "smtp.example.com"
+        )
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "other-secret")
+        # Kept from the rolled-back plan, it was entered for that plan's server.
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+        # Applied without a login, it is removed rather than bound to this server.
+        again = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(again["status"], "complete", again)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+        self.assertNotIn("mail_for", self.c.state())
+
+    def test_a_kept_mail_password_counts_again_once_its_server_is_restored(self):
+        defaults = deepcopy(self.save()["settings"]["notifications"])
+        first = self.apply(self.mail_draft("smtp.example.org", ""))
+        self.assertEqual(first["status"], "complete", first)
+        # Without notifications the second plan writes no alert secrets file.
+        view = self.c.view()
+        settings = deepcopy(view["settings"])
+        settings["notifications"] = defaults
+        second = self.apply(self.c.save({"revision": view["revision"], "settings": settings}))
+        self.assertEqual(second["status"], "complete", second)
+        third = self.apply(self.mail_draft("smtp.example.org", "alerts", "org-secret"))
+        self.assertEqual(third["status"], "complete", third)
+        self.assertEqual(self.rollback(third["plan_id"])["status"], "complete")
+        # The third plan created the file. Kept with a configuration that names
+        # no mail server, its .org password is recorded as entered for .org.
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "org-secret")
+        self.assertEqual(self.c.state()["mail_for"], ["smtp.example.org", 587])
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+        # The second plan never listed the alert secrets file. Rolled back, the
+        # .org configuration it replaced is restored, the server the kept
+        # password was entered for: it counts as entered again.
+        self.assertEqual(self.rollback(second["plan_id"])["status"], "complete")
+        self.assertNotIn("mail_for", self.c.state())
+        view = self.mail_draft("smtp.example.org", "alerts")
+        self.assertEqual(view["settings"]["notifications"]["email"]["host"], "smtp.example.org")
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "org-secret")
+
+    def test_a_rollback_restoring_the_alert_secrets_file_restores_its_mail_server(self):
+        self.save()
+        self.apply(self.mail_draft("smtp.example.com", ""))
+        later = self.apply(self.mail_draft("smtp.example.org", "alerts", "other-secret"))
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        # Applied without a login, the .org password is removed from the file.
+        moved = self.apply(self.mail_draft("smtp.example.net", ""))
+        self.assertEqual(moved["status"], "complete", moved)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+        self.assertNotIn("mail_for", self.c.state())
+        # Rolled back, the file is restored with the server its password was for.
+        self.assertEqual(self.rollback(moved["plan_id"])["status"], "complete")
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "other-secret")
+        self.assertEqual(self.c.state()["mail_for"], ["smtp.example.org", 587])
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+
+    def interrupted(self, view):
+        """Install a plan's files and stop, as a helper restart during an Apply would."""
+        plan = self.c.prepare(view["revision"])
+        self.c.install_files(plan["plan_id"])
+        return plan["plan_id"]
+
+    def test_a_mail_password_left_by_an_interrupted_apply_is_not_bound_to_this_server(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        self.interrupted(self.mail_draft("smtp.example.org", "alerts", "org-secret"))
+        # The file holds the unfinished plan's .org password; .com is still applied.
+        stored = json.loads((self.c.root / "secrets/notify_credentials").read_text())
+        self.assertEqual(stored["smtp_password"], "org-secret")
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+        # It counts as entered for .org, the server it was entered for.
+        self.assertTrue(self.c.secret_bound("smtp_password", self.c.state()["settings"], secret={}))
+        # Applied without a login, the password is removed, not bound to .com.
+        job = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+
+    def test_after_an_upgrade_an_interrupted_apply_s_password_is_not_bound_here(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        # An earlier release wrote this state: it records no alert secrets file.
+        state = self.c.state()
+        state.pop("mail_file")
+        state.pop("mail_revision")
+        self.c.state_path.write_text(json.dumps(state))
+        self.interrupted(self.mail_draft("smtp.example.org", "alerts", "org-secret"))
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+        job = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+
+    def test_after_an_upgrade_the_stored_mail_password_still_counts(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        # An earlier release wrote this state: it records no alert secrets file.
+        state = self.c.state()
+        state.pop("mail_file")
+        state.pop("mail_revision")
+        self.c.state_path.write_text(json.dumps(state))
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts"))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "com-secret")
+        self.assertTrue(self.c.secret_bound("smtp_password", self.c.state()["applied"], secret={}))
+        # Kept by the earlier release's binding, it is still that binding; once
+        # entered again here, it is this release's own.
+        self.assertTrue(self.c.state()["mail_inherited"])
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "new-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertNotIn("mail_inherited", self.c.state())
+
+    def test_a_plan_prepared_by_an_earlier_release_is_prepared_again(self):
+        self.save()
+        view = self.mail_draft("smtp.example.com", "alerts", "com-secret")
+        plan = self.c.prepare(view["revision"])
+        # An earlier release's plan has no mark, though after a downgrade the
+        # state it copied may still hold this release's file record.
+        path = self.c.control / "plans" / plan["plan_id"] / "plan.json"
+        stored = json.loads(path.read_text())
+        stored.pop("mail_checked")
+        self.assertIn("mail_file", stored["previous"])
+        path.write_text(json.dumps(stored))
+        with self.assertRaises(Problem) as caught:
+            self.c.install_files(plan["plan_id"])
+        self.assertEqual(caught.exception.code, "stale_plan")
+        self.assertIsNone(self.c.state()["applied"])
+        again = self.c.prepare(view["revision"])
+        self.c.install_files(again["plan_id"])
+        self.c.complete(again["plan_id"])
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "com-secret")
+
+    def test_the_mail_password_still_counts_once_the_plan_that_wrote_it_is_pruned(self):
+        self.save()
+        first = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(first["status"], "complete", first)
+        for _ in range(PLANS_KEPT + 1):
+            job = self.apply(self.mail_draft("smtp.example.com", "alerts"))
+            self.assertEqual(job["status"], "complete", job)
+        self.assertFalse((self.c.control / "plans" / first["plan_id"]).exists())
+        self.assertTrue(self.c.secret_bound("smtp_password", self.c.state()["applied"], secret={}))
+
+    def test_an_unfinished_apply_for_the_same_server_leaves_the_mail_password_usable(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        # An Apply still running (or stopped) has rewritten the file for .com.
+        self.interrupted(self.mail_draft("smtp.example.com", "alerts", "new-secret"))
+        self.assertTrue(self.c.secret_bound("smtp_password", self.c.state()["applied"], secret={}))
+
+    def test_a_file_an_earlier_release_s_failed_apply_wrote_counts_for_no_server(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        plan_id = self.interrupted(self.mail_draft("smtp.example.com", "alerts", "new-secret"))
+        # As if an earlier release had prepared it and failed after writing its
+        # files: that release's Prepare did not check the password's server.
+        path = self.c.control / "plans" / plan_id / "plan.json"
+        plan = json.loads(path.read_text())
+        plan.pop("mail_checked")
+        plan["status"] = "FAILED"
+        path.write_text(json.dumps(plan))
+        self.assertFalse(self.c.secret_bound("smtp_password", self.c.state()["applied"], secret={}))
+
+    def as_earlier_release(self, plan_id, recorded):
+        """Make a plan look prepared and applied by an earlier release: no mark,
+        and the state's file record not updated by it. After a downgrade
+        (``recorded``) the record this release made before stays; otherwise this
+        release never ran and there is none."""
+        path = self.c.control / "plans" / plan_id / "plan.json"
+        plan = json.loads(path.read_text())
+        plan.pop("mail_checked")
+        plan.pop("mail_inherited")
+        state = self.c.state()
+        if recorded:
+            state["mail_revision"] = plan["previous"]["mail_revision"]
+        else:
+            for key in ("mail_file", "mail_revision", "mail_inherited"):
+                plan["previous"].pop(key, None)
+                state.pop(key, None)
+        self.c.state_path.write_text(json.dumps(state))
+        path.write_text(json.dumps(plan))
+
+    def earlier_release_apply(self, recorded):
+        """Apply .org without a login as an earlier release would: its Prepare
+        kept the .com password, which then counted as entered for .org."""
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        org = (["smtp.example.org", 587], False)
+        with patch.object(type(self.c), "mail_binding", return_value=org):
+            moved = self.apply(self.mail_draft("smtp.example.org", ""))
+        self.assertEqual(moved["status"], "complete", moved)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "com-secret")
+        self.as_earlier_release(moved["plan_id"], recorded)
+        return moved["plan_id"]
+
+    def test_after_a_downgrade_an_earlier_release_s_binding_is_not_trusted(self):
+        self.earlier_release_apply(recorded=True)
+        # That release bound the .com password to .org; here it is not known.
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.org", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+        # Entered again, it is accepted.
+        self.mail_draft("smtp.example.org", "alerts", "org-secret")
+
+    def test_rolling_back_an_earlier_release_s_plan_keeps_a_later_kept_password_s_server(self):
+        defaults = deepcopy(self.save()["settings"]["notifications"])
+        first = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(first["status"], "complete", first)
+        # An earlier release applied a plan without notifications, so without an
+        # alert secrets file.
+        view = self.c.view()
+        settings = deepcopy(view["settings"])
+        settings["notifications"] = defaults
+        older = self.apply(self.c.save({"revision": view["revision"], "settings": settings}))
+        self.assertEqual(older["status"], "complete", older)
+        self.as_earlier_release(older["plan_id"], recorded=False)
+        later = self.apply(self.mail_draft("smtp.example.org", "alerts", "org-secret"))
+        self.assertEqual(later["status"], "complete", later)
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        self.assertEqual(self.c.state()["mail_for"], ["smtp.example.org", 587])
+        # Rolled back too, .com returns; the kept password is still the .org one.
+        self.assertEqual(self.rollback(older["plan_id"])["status"], "complete")
+        self.assertEqual(self.c.state()["mail_for"], ["smtp.example.org", 587])
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+
+    def rolled_back_as_before(self, plan_id):
+        # Rolled back, the password is again the .com one, not bound to .org.
+        self.assertEqual(self.rollback(plan_id)["status"], "complete")
+        self.assertNotIn("mail_for", self.c.state())
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.org", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+        self.mail_draft("smtp.example.com", "alerts")
+
+    def test_rolling_back_an_earlier_release_s_apply_binds_the_mail_password_as_before(self):
+        self.rolled_back_as_before(self.earlier_release_apply(recorded=False))
+
+    def test_a_prepare_after_an_upgrade_leaves_the_binding_an_earlier_release_left(self):
+        plan_id = self.earlier_release_apply(recorded=False)
+        # Any Prepare after the upgrade records the alert secrets file, as the
+        # binding the earlier release left.
+        self.c.prepare(self.mail_draft("smtp.example.net", "")["revision"])
+        self.assertTrue(self.c.state()["mail_inherited"])
+        self.rolled_back_as_before(plan_id)
+
+    def test_an_apply_and_rollback_here_pass_on_the_binding_an_earlier_release_left(self):
+        plan_id = self.earlier_release_apply(recorded=False)
+        # Applied here, a plan that keeps the stored mail password by that
+        # binding passes it on, also when it rewrites the file for a new
+        # Telegram token. Rolled back, the restored file keeps it too.
+        view = self.c.view()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["telegram"] = {"enabled": True, "chat_id": "-1001234"}
+        token = "123456789:" + "B" * 35
+        body = {"revision": view["revision"], "settings": settings, "telegram_bot_token": token}
+        passing = self.apply(self.c.save(body))
+        self.assertEqual(passing["status"], "complete", passing)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "com-secret")
+        self.assertTrue(self.c.state()["mail_inherited"])
+        self.assertEqual(self.rollback(passing["plan_id"])["status"], "complete")
+        self.assertTrue(self.c.state()["mail_inherited"])
+        self.rolled_back_as_before(plan_id)
+
+    def test_an_unfinished_apply_here_passes_on_the_binding_an_earlier_release_left(self):
+        self.earlier_release_apply(recorded=False)
+        view = self.c.view()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["telegram"] = {"enabled": True, "chat_id": "-1001234"}
+        token = "123456789:" + "B" * 35
+        body = {"revision": view["revision"], "settings": settings, "telegram_bot_token": token}
+        # Stopped after rewriting the file for the token, with the password kept
+        # by the earlier release's binding.
+        self.interrupted(self.c.save(body))
+        job = self.apply(self.mail_draft("smtp.example.org", ""))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "com-secret")
+        self.assertTrue(self.c.state()["mail_inherited"])
+
+    def test_two_rollbacks_after_an_upgrade_keep_the_binding_an_earlier_release_left(self):
+        plan_id = self.earlier_release_apply(recorded=False)
+        view = self.c.view()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["email"]["to"] = ["c@example.com"]
+        later = self.apply(self.c.save({"revision": view["revision"], "settings": settings}))
+        self.assertEqual(later["status"], "complete", later)
+        self.as_earlier_release(later["plan_id"], recorded=False)
+        # Rolled back first, before any Prepare since the upgrade.
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        self.assertTrue(self.c.state()["mail_inherited"])
+        self.rolled_back_as_before(plan_id)
+
+    def test_a_file_an_earlier_release_s_rolled_back_plan_created_counts_for_no_server(self):
+        self.save()
+        first = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(first["status"], "complete", first)
+        later = self.apply(self.mail_draft("smtp.example.org", "alerts", "org-secret"))
+        self.assertEqual(later["status"], "complete", later)
+        # An earlier release's Prepare could keep a password typed for another
+        # server in the file its plan created.
+        self.as_earlier_release(later["plan_id"], recorded=False)
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "org-secret")
+        self.assertEqual(self.c.state()["mail_for"], [])
+        for host in ("smtp.example.org", "smtp.example.com"):
+            with self.assertRaises(Problem) as caught:
+                self.mail_draft(host, "alerts")
+            self.assertEqual(caught.exception.code, "password_reentry_required")
+
+    def test_after_a_downgrade_rolling_back_its_apply_binds_the_mail_password_as_before(self):
+        self.rolled_back_as_before(self.earlier_release_apply(recorded=True))
+
+    def test_rolling_back_an_interrupted_apply_restores_the_mail_password_s_server(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "com-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        plan_id = self.interrupted(self.mail_draft("smtp.example.org", "alerts", "org-secret"))
+        self.assertEqual(self.rollback(plan_id)["status"], "complete")
+        stored = json.loads((self.c.root / "secrets/notify_credentials").read_text())
+        self.assertEqual(stored["smtp_password"], "com-secret")
+        self.assertNotIn("mail_for", self.c.state())
+        # The restored password counts as entered for .com again. (The draft
+        # still holds its typed .org password, bound to .org.)
+        settings = deepcopy(self.c.state()["applied"])
+        self.assertTrue(self.c.secret_bound("smtp_password", settings, secret={}))
+
+    def test_two_rollbacks_in_a_row_keep_a_kept_mail_password_unbound(self):
+        self.save()
+        first = self.apply(self.mail_draft("smtp.example.com", ""))
+        later = self.apply(self.mail_draft("smtp.example.org", "alerts", "other-secret"))
+        self.assertEqual(self.rollback(later["plan_id"])["status"], "complete")
+        # The first install never listed the alert secrets file: rolling it back
+        # leaves the later plan's password where it is, still not entered for .com.
+        self.assertEqual(self.rollback(first["plan_id"])["status"], "complete")
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "other-secret")
+        with self.assertRaises(Problem) as caught:
+            self.mail_draft("smtp.example.com", "alerts")
+        self.assertEqual(caught.exception.code, "password_reentry_required")
+
+    def test_a_password_typed_for_another_server_leaves_this_server_s_password(self):
+        self.save()
+        job = self.apply(self.mail_draft("smtp.example.com", "alerts", "mail-secret"))
+        self.assertEqual(job["status"], "complete", job)
+        self.mail_draft("smtp.example.org", "alerts", "other-secret")
+        # Back to this server without a login: the typed password is for .org and
+        # is not kept; the one stored for this server stays.
+        job = self.apply(self.mail_draft("smtp.example.com", ""))
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "mail-secret")
 
     def test_injection_and_unsupported_config_fields_rejected(self):
         for value in (

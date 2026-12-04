@@ -1180,6 +1180,26 @@ class ServiceReportTests(unittest.TestCase):
         # A whole step without any metrics or logs runs and opens nothing.
         self.assertEqual(engine.alert_step(now), [])
 
+    def test_the_heavy_device_alert_reads_live_at_the_time_it_asks(self):
+        from unittest.mock import Mock, patch
+
+        u, engine = self.engine()
+        engine.token_file = "token"
+        engine.config["wan_speeds"] = {"wan1": {"down_mbps": 100, "up_mbps": 20}}
+        clock = [1000.0]
+
+        def slow_rules(now):
+            clock[0] += 15  # an unreachable FortiGate times out
+            return None
+
+        engine.sdwan_rules = slow_rules
+        engine.live = Mock(side_effect=u.ServiceError("reports_busy"))
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        with patch.object(u.time, "monotonic", side_effect=lambda: clock[0]):
+            engine.alert_step(now)
+        # The reading's age counts the time spent before the read.
+        engine.live.assert_called_once_with(now + 15)
+
     def test_a_report_is_retried_when_usage_is_only_busy(self):
         from unittest.mock import patch
 

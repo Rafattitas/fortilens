@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 import yaml
-from .common import Problem, atomic, guarded, load, report_failure, setup
+from .common import Problem, atomic, fingerprint, guarded, load, report_failure, setup
 import notifications  # noqa: E402  (portable/, on the path through .common)
 from .models import Change, Settings
 
@@ -50,6 +50,21 @@ def destination(settings, key):
         return [settings.get("fortigate_host", ""), settings.get("api_port", 443)]
     email = (settings.get("notifications") or {}).get("email") or {}
     return [email.get("host", ""), email.get("port", 587)]
+
+
+def stored_for(key, state):
+    """The server a stored secret counts as entered for, or None when unknown.
+
+    It is the applied server's. After a first install is rolled back nothing is
+    applied, but its kept files still hold the secrets entered for its servers.
+    A rollback that keeps a mail password entered for another server than the
+    restored one records that server (`mail_for`; empty when unknown). For the
+    mail password, see also `PlansMixin.mail_entered_for`.
+    """
+    if key == "smtp_password" and "mail_for" in state:
+        return state["mail_for"] or None
+    applied = state.get("applied") or state.get("retained")
+    return destination(applied, key) if applied else None
 
 
 class Configuration(CandidateMixin, PlansMixin):
@@ -321,10 +336,11 @@ class Configuration(CandidateMixin, PlansMixin):
                 present = False
             if not present:
                 return True
-            # After a first install is rolled back nothing is applied, but its
-            # kept files still hold the secrets entered for its servers.
-            applied = state.get("applied") or state.get("retained")
-            bound = destination(applied, key) if applied else None
+            bound = (
+                self.mail_entered_for(state, fingerprint(self.root / NOTIFY_SECRET))
+                if key == "smtp_password"
+                else stored_for(key, state)
+            )
         return list(bound or []) == wanted
 
     def require_bound(self, key, settings, state=None, secret=None):

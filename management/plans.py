@@ -18,6 +18,24 @@ from .compose_policy import NOTIFY_KEYS, NOTIFY_SECRET, SERVICES, _compose_chang
 PLANS_KEPT = 5
 
 
+def mail_recorded(state):
+    """Whether this release recorded the state's mail binding for its applied
+    revision. After a downgrade an earlier release can apply or roll back
+    without updating the record."""
+    return "mail_file" in state and state.get("mail_revision") == state.get("applied_revision")
+
+
+def record_mail(state, held, revision, inherited):
+    """Record the alert secrets file an Apply or rollback of this release left
+    (fingerprint ``held``) as the one the binding describes, for ``revision``.
+    ``inherited``: the binding is still the one an earlier release left."""
+    state.update(mail_file=held, mail_revision=revision)
+    if inherited:
+        state["mail_inherited"] = True
+    else:
+        state.pop("mail_inherited", None)
+
+
 class PlansMixin:
     """The plan lifecycle. Each plan is a private folder under control/plans."""
 
@@ -39,6 +57,15 @@ class PlansMixin:
                     "interrupted_draft",
                     "The last draft save was interrupted. Save the form again before preparing.",
                 )
+            # A state an earlier release wrote records no alert secrets file: the
+            # file as it is now is the one its mail binding describes. Recorded
+            # before this plan can write another (see mail_entered_for), as the
+            # binding that release left (see mail_binding).
+            if "mail_file" not in state:
+                state["mail_file"] = fingerprint(self.root / NOTIFY_SECRET)
+                state["mail_revision"] = state.get("applied_revision")
+                state["mail_inherited"] = True
+                atomic(self.state_path, state)
             # The candidate hands the saved token and mail password to the
             # services, which send them to the servers this draft names.
             for key in ("token", "smtp_password"):
@@ -71,19 +98,30 @@ class PlansMixin:
             files = self._patch(stage, settings, c)
             if not self.compose():
                 c = self._fresh_candidate(stage, settings, files)
-            if NOTIFY_SECRET in files or any(pending.get(k) for k in NOTIFY_KEYS):
-                from .configuration import destination  # configuration imports this module
+            from .configuration import destination, notifications  # it imports this module
 
+            # The mail password left stored must be one entered for this draft's
+            # mail server: typed with the draft for it, or else the stored one when
+            # it was entered for this server. Any other passed only because this
+            # draft never sends it (no login or no server). Once applied it would
+            # count as entered for this server, so it is not kept.
+            mail = destination(state["settings"], "smtp_password")
+            typed = pending.get("smtp_password")
+            stored = notifications.read_secrets(self.root / NOTIFY_SECRET).get("smtp_password")
+            held = fingerprint(self.root / NOTIFY_SECRET)
+            bound, inherited = self.mail_binding(state, held)
+            if typed and list(pending.get("smtp_password_for") or mail) == mail:
+                password, inherited = typed, False
+            elif stored and list(bound or []) == mail:
+                password = stored
+            else:
+                password, inherited = "", False
+            foreign = password != (typed or stored or "")
+            if NOTIFY_SECRET in files or any(pending.get(k) for k in NOTIFY_KEYS) or foreign:
                 merged = {k: v for k, v in self.notify_secrets().items() if v}
-                mail = destination(state["settings"], "smtp_password")
-                if pending.get("smtp_password") and (
-                    list(pending.get("smtp_password_for") or mail) != mail
-                ):
-                    # Typed for another mail server, and saved only because this
-                    # draft never sends it (no login or no server). Stored, it would
-                    # count as entered for this server once applied; it replaced the
-                    # old one, so neither stays.
-                    merged.pop("smtp_password", None)
+                merged.pop("smtp_password", None)
+                if password:
+                    merged["smtp_password"] = password
                 files[NOTIFY_SECRET] = (json.dumps(merged) + "\n").encode()
             if self.compose() and "ca" in pending and pending["ca"]:
                 files["secrets/web-fortigate-ca.pem"] = pending["ca"].encode()
@@ -114,6 +152,12 @@ class PlansMixin:
                 "previous": state,
                 "created": time.time(),
                 "secret_fingerprint": fingerprint(self.secret_path),
+                # This Prepare kept only a mail password entered for the plan's
+                # mail server. Earlier releases' plans have no such mark.
+                "mail_checked": True,
+                # The stored mail password it kept counted as entered for this
+                # server only by the binding an earlier release left.
+                "mail_inherited": inherited,
                 # A first installation starts every enabled service.
                 "affected_services": (
                     self.affected_services(folder, records) if state["configured"] else None
@@ -295,6 +339,14 @@ class PlansMixin:
             folder, plan = self.plan(identity)
             if plan["status"] != "PREPARED" or plan["revision"] != self.state()["revision"]:
                 raise Problem("stale_plan", "Prepare and review the latest revision.", 409)
+            if plan.get("mail_checked") is not True:
+                # An earlier release's Prepare could keep a mail password entered
+                # for another server than the plan's.
+                raise Problem(
+                    "stale_plan",
+                    "This plan was prepared by an earlier release. Prepare and review it again.",
+                    409,
+                )
             if fingerprint(self.secret_path) != plan["secret_fingerprint"]:
                 raise Problem(
                     "draft_changed", "The write-only credential draft changed after review.", 409
@@ -366,6 +418,19 @@ class PlansMixin:
                 # The draft's write-only values move with it to the new revision.
                 pending["revision"] = revision
                 atomic(self.secret_path, pending)
+            from .configuration import destination  # configuration imports this module
+
+            # The server the stored mail password was entered for just now, for an
+            # alert secrets file this plan leaves as it is. (The files are
+            # already restored; this one only if the plan listed it.) When an
+            # earlier release applied this plan, its Prepare could keep a password
+            # entered for another server than the plan's, and the binding from
+            # before the plan holds, unless this release has recorded one of its
+            # own since (not one passed on from the binding the earlier release
+            # left).
+            held = fingerprint(self.root / NOTIFY_SECRET)
+            own = mail_recorded(state) and not state.get("mail_inherited")
+            was_for, was_inherited = self.mail_binding(state if own else previous, held)
             state.update(
                 revision=revision,
                 configured=previous["configured"],
@@ -381,10 +446,40 @@ class PlansMixin:
                     retained = plan["settings"]
                 else:
                     retained = previous.get("retained")
-            if retained is None:
-                state.pop("retained", None)
+
+            # A stored mail password counts as entered only for the mail server it
+            # was entered for: the console does not send it to another, or let a
+            # draft name another, until it is entered again. The alert secrets
+            # file is either restored, with the server it had before this plan;
+            # or created by this plan and kept, with this plan's password; or left
+            # as it is, with the server it had just now. That server is recorded
+            # when the restored configuration does not imply it (empty when
+            # unknown), with the file it describes; the next apply clears the
+            # record. A file an earlier release's plan created holds whatever
+            # password its Prepare kept, not one checked for its server. The
+            # record also keeps whether the binding is still one an earlier
+            # release left.
+            def mail(settings):
+                return destination(settings, "smtp_password") if settings else None
+
+            row = next((r for r in plan["files"] if r["path"] == NOTIFY_SECRET), None)
+            if row is None:
+                mail_for, inherited = was_for, was_inherited
+            elif row["before"] is None:
+                # Nothing was stored before the plan created the file.
+                mail_for = mail(plan["settings"]) if plan.get("mail_checked") is True else None
+                inherited = False
             else:
-                state["retained"] = retained
+                mail_for, inherited = self.mail_binding(previous, row["before"])
+            mail_for = list(mail_for or [])
+            if mail_for == mail(state.get("applied") or retained):
+                mail_for = None
+            record_mail(state, held, state.get("applied_revision"), inherited)
+            for key, value in (("retained", retained), ("mail_for", mail_for)):
+                if value is None:
+                    state.pop(key, None)
+                else:
+                    state[key] = value
             atomic(self.state_path, state)
             # Do not record a completed rollback before its configuration state
             # is durable. A failed state write keeps the plan recoverable.
@@ -392,6 +487,56 @@ class PlansMixin:
             atomic(folder / "plan.json", plan)
             self.audit("configuration_rollback")
             return state
+
+    def mail_entered_for(self, state, held):
+        """The mail server the password in an alert secrets file was entered
+        for (see `mail_binding`). None when unknown."""
+        return self.mail_binding(state, held)[0]
+
+    def mail_binding(self, state, held):
+        """The mail server the password in an alert secrets file was entered
+        for, and whether that is only the binding an earlier release left.
+
+        ``held`` is the file's fingerprint. ``state`` binds the file an Apply or
+        rollback of this release left, or the one there was when this release
+        first prepared a plan (`mail_file`, for the applied revision
+        `mail_revision`). Until then a state of an earlier release binds whatever
+        file there is, as that release did: to the applied mail server. A binding
+        this release passes on from it stays marked `mail_inherited`. After a
+        downgrade, an earlier release that applied or rolled back since leaves a
+        binding not known here. A file changed since was written by a plan whose
+        Apply has not finished; that plan's Prepare (of this release) kept only a
+        password entered for the plan's own mail server. None when unknown.
+        """
+        from .configuration import destination, stored_for  # it imports this module
+
+        if "mail_file" not in state:
+            return stored_for("smtp_password", state), True
+        if not mail_recorded(state):
+            return None, False
+        if held == state["mail_file"]:
+            return stored_for("smtp_password", state), bool(state.get("mail_inherited"))
+        writer = None
+        for path in (self.control / "plans").glob("*/plan.json"):
+            try:
+                plan = load(path, {})
+                if (
+                    plan["status"] in ("APPLYING", "APPLIED", "FAILED", "ROLLED_BACK")
+                    and plan.get("mail_checked") is True
+                    and isinstance(plan["settings"], dict)
+                    and any(
+                        row["path"] == NOTIFY_SECRET and row["after"] == held
+                        for row in plan["files"]
+                    )
+                    and (writer is None or plan["created"] > writer["created"])
+                ):
+                    writer = plan
+            except (OSError, ValueError, TypeError, KeyError):
+                continue  # An unreadable plan names no server.
+        if writer is None:
+            return None, False
+        inherited = writer.get("mail_inherited") is True
+        return destination(writer["settings"], "smtp_password"), inherited
 
     def prune_plans(self, keep):
         """Delete all but the newest reviewed plans; ``keep`` and running ones stay.
@@ -433,6 +578,14 @@ class PlansMixin:
                 configured=True, applied_revision=plan["revision"], applied=plan["settings"]
             )
             state.pop("retained", None)
+            state.pop("mail_for", None)
+            # The mail password now stored is the one this plan wrote or kept.
+            record_mail(
+                state,
+                fingerprint(self.root / NOTIFY_SECRET),
+                plan["revision"],
+                plan.get("mail_inherited") is True,
+            )
             plan["status"] = "APPLIED"
             atomic(folder / "plan.json", plan)
             atomic(self.state_path, state)

@@ -113,9 +113,26 @@
   than the restored secret's, and these sent the secret there. After rolling
   back a first install, whose files are kept, its secrets still work for the
   servers they were entered for, also when a later Apply is rolled back to
-  those files. A mail password entered for another mail server is not stored
-  when a draft without a mail login is applied, so a login added later does
-  not send it to the new server.
+  those files. A rollback keeps an alert secrets file the undone Apply
+  created; a mail password in it that was entered for another mail server
+  than the restored one must be entered again before it is sent, unless a
+  later rollback restores the server it was entered for. When a draft
+  without a mail login is applied, a mail password entered for another mail
+  server is not kept: a typed one is discarded and a stored one removed, so a
+  login added later does not send it to the new server. A rollback restores a
+  removed password with its server. A mail password written by an Apply that
+  has not finished, such as one interrupted after writing its files, counts as
+  entered for that Apply's mail server, not the applied one. A configuration
+  plan prepared before upgrading to this release is refused at Apply: prepare
+  it again. After a downgrade, once the earlier release has applied or rolled
+  back a configuration, the mail password must be entered again after
+  upgrading back. Rolling back an earlier release's Apply that created the
+  alert secrets file keeps the file, and its mail password must be entered
+  again. Until it is entered again, a stored mail password keeps the binding
+  the earlier release gave it: the applied mail server, and after rolling
+  back an earlier release's Apply, the server applied before it. Enter it
+  again after upgrading if an earlier release applied a mail server change
+  without a mail login, or rolled back an Apply that created the file.
 - An Apply rewrites the accounting service's copy of the FortiGate API token
   when it differs from the exporter's, so both read the FortiGate with the
   same token; a matching copy is left alone and restarts nothing.
@@ -209,7 +226,12 @@
   row even when Live usage redrew it meanwhile.
 - While another person or website loads, a redraw of People or Websites, such
   as typing in the search box, keeps naming the one whose devices are shown.
-  It put the new name over the previous one's devices.
+  It put the new name over the previous one's devices. Clear is offered
+  whenever a person or website is shown, and the demo's Websites page opens
+  on the overview, as an installation does. In Recent 5 minutes, which keeps
+  no person or website totals, the title names the chosen one and Clear
+  drops it; it kept the name of the one shown before and Clear changed
+  nothing.
 
 ### Internal
 

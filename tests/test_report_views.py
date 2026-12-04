@@ -212,6 +212,16 @@ process.stdin.on('end',async()=>{
    assert.equal($('people-devices-title').textContent,'Devices used by person-b');
    requests.at(-1).resolve(reply([],'person-a'));await settle();
    assert.equal($('people-title').textContent,'person-a');
+   // A shown person keeps Clear while the selection is already empty; the overview has none.
+   c.peopleSelection().person=undefined;c.renderPeople(c.state.peopleReport);
+   assert.equal($('people-clear').hidden,false);
+   c.renderPeople(reply([]));assert.equal($('people-clear').hidden,true);
+   assert.equal($('people-title').textContent,'People');
+   // Recent 5 minutes shows no person; Clear drops the chosen one and the title follows.
+   c.state.period='recent';c.selectPerson('person-b');await settle();
+   assert.equal($('people-title').textContent,'person-b');assert.equal($('people-clear').hidden,false);
+   c.selectPerson(undefined);await settle();
+   assert.equal($('people-title').textContent,'People');assert.equal($('people-clear').hidden,true);
   }else if(config.scenario==='websites'){
    section('sites-section',['sites-note','sites-stats','sites-title','sites-clear','sites-body','sites-empty',
     'sites-count','sites-devices-block','sites-devices-title','sites-devices','sites-search','sites-top','range-label']);
@@ -234,6 +244,16 @@ process.stdin.on('end',async()=>{
    assert.equal($('sites-clear').hidden,false);
    requests.at(-1).resolve(reply([],'site-a.example'));await settle();
    assert.equal($('sites-title').textContent,'site-a.example');
+   // A shown website keeps Clear while the selection is already empty; the overview has none.
+   c.siteSelection().site=undefined;c.renderWebsites(c.state.sitesReport);
+   assert.equal($('sites-clear').hidden,false);
+   c.renderWebsites(reply([]));assert.equal($('sites-clear').hidden,true);
+   assert.equal($('sites-title').textContent,'Websites');
+   // Recent 5 minutes shows no website; Clear drops the chosen one and the title follows.
+   c.state.period='recent';c.selectSite('site-b.example');await settle();
+   assert.equal($('sites-title').textContent,'site-b.example');assert.equal($('sites-clear').hidden,false);
+   c.selectSite(undefined);await settle();
+   assert.equal($('sites-title').textContent,'Websites');assert.equal($('sites-clear').hidden,true);
   }else if(config.scenario==='volume'){
    const day=(label,a,b)=>({label,lines:{'uplink-a':{download_bytes:a,upload_bytes:1,coverage_pct:100},
     'uplink-b':{download_bytes:b,upload_bytes:1,coverage_pct:100}}});
