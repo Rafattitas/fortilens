@@ -184,6 +184,63 @@ class FollowFortiGateTests(unittest.TestCase):
         self.assertEqual((report["timezone"], report["timezone_label"]), ("UTC", "UTC"))
 
 
+class MidnightGapTests(unittest.TestCase):
+    """Egypt's spring-forward skips midnight: 2026-04-24 starts at 01:00 local time."""
+
+    CAIRO = {**CONFIG, "accounting_timezone": "Africa/Cairo", "accounting_websites": True}
+    GAP_DAY = "2026-04-23T22:00:00Z"  # 01:00 local, the first instant of 2026-04-24
+    NEXT_DAY = "2026-04-24T21:00:00Z"
+    THURSDAY = "2026-04-30T09:00:00Z"
+
+    def setUp(self):
+        try:
+            self.zone = a.tz("Africa/Cairo")
+        except ValueError as error:  # Windows Python ships no IANA data without tzdata
+            self.skipTest(str(error))
+        if datetime.fromtimestamp(at(self.GAP_DAY), self.zone).hour != 1:
+            self.skipTest("This IANA database predates Egypt's 2023 daylight saving time")
+        self.store = a.Store(":memory:", self.CAIRO, INVENTORY)
+        self.addCleanup(self.store.close)
+        with self.store.db:
+            self.store.set_state("websites_since_ns", 0)
+        site = record("2026-04-24T06:59:59Z", type="utm", subtype="app-ctrl", logid="1059028704")
+        for key in ("sentdelta", "rcvddelta", "duration"):
+            site["fields"].pop(key)
+        site["fields"]["hostname"] = "www.example.com"
+        self.store.ingest([site, record("2026-04-24T07:00:00Z", app="Example", appcat="Video")])
+
+    def test_the_day_starts_at_its_first_existing_time(self):
+        start = a.timestamp_ns(self.GAP_DAY)
+        self.assertEqual(a.day_start_ns(date(2026, 4, 24), self.zone), start)
+        self.assertTrue(a.starts_day(start, self.zone))
+        self.assertFalse(a.starts_day(start + 3600 * NS, self.zone))
+        self.assertEqual(days(self.store), ["2026-04-24"])
+
+    def test_whole_day_reads_use_summaries_after_the_ledger_expired(self):
+        self.store.prune(self.THURSDAY, ledger_days=3)
+        # "Last 7 days" on the next Thursday starts on the gap day.
+        start, end = a.period_bounds("week", self.THURSDAY, self.zone)
+        self.assertEqual(start, a.timestamp_ns(self.GAP_DAY))
+        self.assertEqual(self.store.report(start, end)["totals"]["upload_bytes"], 100)
+        day = (self.GAP_DAY, self.NEXT_DAY)
+        self.assertEqual(self.store.report(*day)["totals"]["download_bytes"], 200)
+        self.assertEqual(self.store.applications(*day)["totals"]["upload_bytes"], 100)
+        websites = self.store.websites(*day, now=self.THURSDAY)
+        self.assertEqual([row["site"] for row in websites["sites"]], ["example.com"])
+
+    def test_website_periods_may_start_or_end_on_the_gap_day(self):
+        now = self.THURSDAY
+        self.assertEqual(
+            self.store.site_days(self.GAP_DAY, self.NEXT_DAY, now), ("2026-04-24", "2026-04-24")
+        )
+        self.assertEqual(
+            self.store.site_days("2026-04-22T22:00:00Z", self.GAP_DAY, now),
+            ("2026-04-23", "2026-04-23"),
+        )
+        with self.assertRaises(ValueError):
+            self.store.site_days("2026-04-23T23:00:00Z", self.NEXT_DAY, now)
+
+
 def days_of(path, config):
     store = a.Store.open_readonly(path, config, INVENTORY)
     try:

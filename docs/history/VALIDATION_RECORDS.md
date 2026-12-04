@@ -478,3 +478,178 @@ tests passed; the 15 tests that need Node.js or Git were run separately and
 passed. Building the release archives was not run on the test server (its
 package mirror was unreachable at usable speed); no release file list changed.
 The page was reviewed by the operator on the real installation.
+
+## Long-lived sessions on the test installation, 2026-12-03
+
+Release candidates built from `codex/incremental-derive` and installed with
+`sudo ./install.sh --upgrade` on the web-managed test installation, which runs
+the accounting service with a 2-CPU and 512 MiB limit. Before the upgrade its
+writer was about 40 hours (2,420 minutes of logs) behind.
+
+- `3e88f1e`, the tail path alone: the first batch after the restart derived
+  2,035 sessions in full and built 871 footprints. The hourly cleanup failed
+  with `SQLITE_FULL` (its statement journal outgrew the 16 MiB `/tmp`) and was
+  tried again before every batch, so no further batch completed before the
+  next release candidate. The cleanup fix (`70f6a09`) deletes website
+  links a page at a time and waits 10 minutes after a failure.
+- `70f6a09`: the first batch was stored about 9 minutes after the restart.
+  From the second batch on, 700 to 850 sessions a batch took the tail path,
+  and every full derivation was a session without a footprint; no other
+  fallback occurred. The lag fell from 2,440 to 1,553 minutes in 34 minutes:
+  30 to 50 minutes of logs a minute while batches held 2,000 to 3,000 records,
+  10 to 20 while they held 6,000 to 10,000. The writer stored about 830
+  received records a second and used about one CPU core; derivation took about
+  30% of its time (py-spy, 2 minutes). Footprints held grew to 2,630 in
+  14 MiB. Memory stayed at its limit, mostly page cache, with about 6,000 to
+  8,000 limit hits a minute.
+- `17b9ae8`, the final code with this documentation's first part: the first
+  batch after the restart derived 5,654 sessions in full and built 1,054
+  footprints, at a point of the backlog with about 9,400 records a batch and
+  while benchmarks shared the disk; it was stored about 21 minutes after the
+  restart. Then about 1,100 sessions a batch took the tail path, again with no
+  fallback but sessions without a footprint, and over seven minutes the writer
+  stored about 980 received records a second, about 12 minutes of logs a
+  minute at 10,000 records a batch. No error or failed cleanup was logged.
+
+The service prunes the ledger before its first batch and then hourly, on the
+same thread, so it stores no batch while a prune runs. Most of the 21 minutes
+before `17b9ae8`'s first batch was most likely its prune: until about 12:21 UTC
+the container showed the low CPU, shrinking process memory and frequent
+memory-limit hits of the hourly prunes at 13:05 and 14:05, which without a
+restart kept the writer from storing a batch for 22 and 21 minutes (including
+the first batch after each). They removed about 9 and 15.5 hours of old
+records, and the restart prune about 15.5 hours, like the 14:05 one. The same
+signs cover about 6 of `70f6a09`'s 9 minutes. These earlier prunes were
+inferred from the stored `last_batch` and the container's counters only; the
+first batch's own time was not measured.
+
+The backlog was cleared between 14:37 and 14:50 UTC (about 14:45 at the
+preceding rate). From 14:50 to 16:40, py-spy samples of the writer and the
+stored `ledger_floor_ns` showed when each prune ran and committed. Outside
+prunes and the minute after each, the lag averaged 22 seconds and never
+exceeded 39 (277 samples, 20 seconds apart), while traffic fell from about
+2,000 to 3,000 new records a batch to about 500 to 750. The 15:05 prune
+removed 4.6 hours of old records (30 November 10:27 to 15:04 UTC), as much log
+time as the writer had processed since the 14:05 prune, and ran for about
+14 minutes (lag peak 14.3 minutes): about 5 minutes in old session records, 3
+in old deliveries, 2 in skipped records, 1 in website links and 2 in the
+remaining deletes and the commit, about 1.5 of them after the new floor was
+already visible to other connections. The 16:05 prune removed one hour and ran
+for about 3 minutes; no batch was stored for about 3.5 minutes, the lag peaked
+at 3.6 minutes and was 17 seconds at the next sample.
+
+Checks on the final code (`a29bbdc`) and on this documentation: Ruff,
+formatting and the repository check passed, 855 unit tests passed (32 skipped
+that need Node.js or Git), line and branch coverage 86.24%.
+`tests/support/compare_engines.py` compared every table with `804cc1a` after
+every batch in 14 scenarios (both storage formats, pruning, reopening, websites,
+evicted and oversized footprints, the session event limit and the tail path
+turned off): all identical, with up to 4,747 sessions derived on the tail path
+in one run.
+
+Writer SQLite cache, measured and left at 2 MiB: on the busy-site benchmark
+under the service's limits (0.5 CPU, 512 MiB), three alternating runs each gave
+a median batch of 3.34 to 3.42 s at 2 MiB and 3.05 to 3.13 s at 64 MiB, with
+read system calls per batch falling from about 78,000 to 12,500. The 64 MiB
+cache raised peak memory from about 174 to 239 MiB and roughly doubled the
+memory-limit hits (about 1,000 to 1,900 a run), and one run at 32 MiB was no
+faster than 2 MiB. On an installation whose accounting memory is already at its
+limit, that page cache matters more than a 9% shorter batch, so the cache is
+unchanged; a live comparison would be needed first.
+
+Not verified: the writer at the site's busiest hours (the samples above were
+14:50 to 16:40 UTC); how long the first batch after a restart takes on its own;
+a FortiGate offset change on live traffic; and a live site with footprints near
+their 8,192-session or 32 MiB limit.
+
+## Hourly prune in steps on the test installation, 2026-12-03
+
+`1a27c77` on `codex/incremental-derive` runs the hourly prune in steps of at
+most 20,000 rows or 10 seconds, with a batch after each. It was installed as a
+release candidate at 20:30 UTC with `sudo ./install.sh --upgrade` on the same
+test installation, which by then had caught up with its logs.
+
+Checks on `1a27c77`: Ruff, formatting and the repository check passed, 864
+unit tests passed (32 skipped that need Node.js or Git), line and branch
+coverage 86.42%. `tests/test_accounting_prune.py` keeps the earlier
+single-transaction prune as an oracle and compares every table after a pass in
+steps (12 random seeds, steps of a few rows, late deliveries, restarts and
+failures between steps, summary rows paged over more than 50 steps). With
+`tests/support/compare_engines.py --prune-between`, which runs one step after
+each batch and finishes the pass at the end, 8 scenarios against `c819eb3`
+(with `PRUNE_STEP_ROWS=37`) and 6 against the tail path turned off, up to 476
+steps a run, were all identical. Query plans read from a sidecar with the test
+database opened read-only showed every prune query searching an index (old sessions through
+`compact_events_stamp`, deliveries, skipped records and website links through
+their stamp indexes), with no table scan. An independent review found the
+summary deletes unbounded in one step and the pass bookkeeping wrong after a
+storage cleanup or a failed step; both were fixed with tests before the commit.
+
+The prune at 20:05 UTC, the last with the previous release candidate, removed
+53,827 ledger records of 23,970 sessions, 80,374 deliveries, 26,551 skipped
+records and 9,803 website links. The passes in steps removed:
+
+| Pass (UTC) | Ledger records | Sessions | Deliveries | Skipped | Links | Steps | Prune time | Longest step | Lag peak that hour |
+|---|---|---|---|---|---|---|---|---|---|
+| 21:30 | not counted | | | | | 9 | 36.7 s | 8.2 s | 0.59 min |
+| 22:30 | 46,227 | 18,918 | 71,094 | 24,869 | 7,362 | 9 | 28.5 s | 6.9 s | 0.59 min |
+| 23:30 | 45,634 | 18,682 | 69,445 | 23,818 | 7,828 | 9 | 30.2 s | 6.2 s | 0.69 min |
+
+The lag peaks are the hourly maximum of `fortilens_accounting_processing_lag_seconds`
+in Prometheus. With the previous release candidate the hours with a prune had
+peaked at 2.38, 1.78, 1.80 and 1.65 minutes (17:00 to 20:00 UTC). A read-only
+sidecar polled the stored pass, floor and last batch every 3 seconds: during
+each pass a batch was stored after every step, 3 to 6 seconds apart, with 13 to
+280 new records. The highest lag it read was at the first step of the 21:30
+and 23:30 passes (40 and 42 seconds): a pass starts when a poll is due and the
+lag is already near its 30-second peak. Otherwise the lag stayed at 7 to
+19 seconds during the passes. The
+batch right after each pass had a lag of 8 or 9 seconds. Between passes the
+lag peaked at about 35 seconds. No error or failed prune was logged, and the
+stored pass was cleared at the end of each.
+
+Not verified: a pass at the site's busiest hours (these removed evening hours
+of 30 November); a pass over a backlog of several hours; a step that fails on
+live traffic; and the legacy ledger, which still prunes in one transaction, on
+a live site.
+
+## Review fixes on the test installation, 2026-12-04
+
+The prune in steps (`1a27c77`) ran through the working hours of 4 December, a
+Friday with light ingest at the site: eight passes from 07:34 to 14:36 UTC took
+67 to 129 seconds each, the longest step 6.2 to 8.4 seconds, and the hourly
+peak of `fortilens_accounting_processing_lag_seconds` stayed at 0.59 to 0.66
+minutes. No error or failed prune was logged.
+
+`fcb0a9b`, the fixes of a full review of the branch, was then installed as
+release candidate rc.8 at 17:01 UTC, and `02d1e53`, the fixes a second review
+of those fixes found, as rc.9 at 22:18 UTC, both with
+`sudo ./install.sh --upgrade` on the same test installation. Both upgrades
+finished without error. After rc.9 every container was up and the portal and
+accounting containers healthy; the health endpoint, People and Websites for
+today and the week, a chosen person and a chosen website, and Live usage all
+answered (the week's Websites in 1.4 seconds, the rest in under 0.3 seconds);
+the console answered on its HTTPS address and refused its API and login page
+without a password (401); its certificate is valid until November 2027; and
+the services logged no error in the first minutes. The processing lag was
+13 seconds, with a peak of 20 seconds over the 15 minutes after the upgrade.
+
+Checks on `02d1e53`: Ruff, formatting, the repository check and the frontend
+script check passed. Of 898 unit tests, with Node.js for the report page
+tests, only `test_installer_flow_matches_the_recorded_results` failed, in its
+11 scenarios: it fails the same way on `main` on a host that has a FortiLens
+helper key of its own, as this test server does. `tools/release.py build` and
+`verify` passed for v0.7.4-rc.9 (243 files in the full archive, 28 in the
+portable one). 35 mutations of the mail password binding were each caught by
+at least one test. Eight review rounds of the mail password changes, each by
+three independent reviewers, converged on recording which mail server the
+stored password was entered for, instead of inferring it; the last round
+found nothing. A separate review of the other changes found that in Recent
+5 minutes the Websites and People titles kept the previous selection and Clear
+did nothing; this predated the branch and was fixed with tests.
+
+Not verified: a pass in steps with busy ingest and heavy deletion on a
+working day; the demo browser check, left to CI; and rolling back an older
+plan than the latest from the history, which can still leave a later plan's
+mail password for the accounting service to send to the restored mail server
+(it predates the branch and is not changed here).

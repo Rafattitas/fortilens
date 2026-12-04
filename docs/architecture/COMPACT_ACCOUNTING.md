@@ -58,7 +58,7 @@ python3 accounting_migrate.py --slim /path/usage.sqlite /path/usage.slim.sqlite 
 
 `--slim` copies one consistent snapshot, converts unsupported rows to markers,
 compresses the remaining details, runs `VACUUM INTO` and publishes only after the
-deliveries, daily, quality, state, remaining events/facts and every whole-day,
+deliveries, every other table, remaining events/facts and every whole-day,
 six-hour partial-window and whole-span report match the source. The source file is
 never changed. Keep the original until the new file has been validated in service.
 
@@ -85,7 +85,9 @@ filesystem operation or an automatic installer action.
    ```
 
 5. Require a successful result. The tool compares the count and ordered logical
-   SHA256 stream of every events/facts/deliveries/daily/quality/state row. It also
+   SHA256 stream of every events/facts/deliveries row and of every other table:
+   daily, quality, state and the application, website and device-profile tables.
+   A table it does not know stops the copy instead of being left out. It also
    checks destination SQLite integrity and foreign keys. Failed copies are
    removed; the source is never replaced. Verification cannot be disabled.
 6. Compare reports for pinned day/week/month/custom bounds, devices, VLANs,

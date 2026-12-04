@@ -175,8 +175,8 @@ class ConfigurationCATests(unittest.TestCase):
                 handler.send_response = Mock()
                 handler.send_header = Mock()
                 handler.end_headers = Mock()
-                # The operating-system peer check is independently covered by
-                # management error tests; this synthetic peer uses its fixed UID.
+                # This synthetic peer is the allowed web UID. Rejected peers, keys
+                # and paths are covered in test_management_errors.py.
                 import struct
 
                 handler.connection.getsockopt.return_value = struct.pack("3i", 1, 42, 42)

@@ -110,6 +110,26 @@ Recorded usage by website, when website accounting is enabled.
 Main response fields: `enabled`, `sites`, `devices`, `summary`, `first_day` and
 `last_day`.
 
+### `/api/people`
+
+Recorded usage by the person the FortiGate named on each traffic record (its
+`user` or `unauthuser` field). Records that name nobody are not included.
+
+| Parameter | Meaning |
+|---|---|
+| period selection, `device`, `vlan` | As above. Totals are kept per day, so a period must start at midnight and end at midnight or within the current day. |
+| `person` | Select one person (the name in lower case) and add their devices. |
+
+Main response fields: `people` (each with `person`, `upload_bytes`,
+`download_bytes`, `total_bytes`, `devices`, `device_names` and `last_event_ns`),
+`devices` (the selected person's), `summary` (`total_bytes`, `people`,
+`top_person`, `devices`, `internet_bytes` and `coverage`, the named share of
+recorded Internet usage), `since_ns` (when a record first named someone),
+`first_day` and `last_day`.
+
+Device rows elsewhere carry the last person named on the device in
+`profile.person`, with `profile.person_ns`.
+
 ### `/api/live`
 
 Current Internet bandwidth from the FortiGate's realtime statistics, cached for
@@ -237,7 +257,10 @@ Processing state: `checkpoint_ns`, `last_delivery_ns`, `last_received_event_ns`,
 `processing_lag_seconds`, `last_poll_ok`, `last_error`, `parser_rejections`,
 `late_rejections`, `replay_candidates`, `ledger_floor_ns`, `summary_floor_day`,
 `inventory_available`, `source_identity_bound`, `app_ids_seen` and `fortigate`
-(FortiOS version and Live usage support).
+(FortiOS version and Live usage support). `long_sessions` (sessions that went
+over 10,000 retained records, whose older records stay as counted) and
+`long_session_uncounted_records` (later-arriving records older than such a
+session's newest 10,000, kept but not counted) appear once they are not zero.
 
 ### `/metrics`
 

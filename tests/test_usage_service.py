@@ -66,6 +66,9 @@ class UsageServiceTests(unittest.TestCase):
         )
         engine = u.Engine(store, fetch=raw_api([]))
         cursor = a.timestamp_ns("2026-10-20T12:00:00Z")
+        # A pass the hourly prune began: the storage prune finishes it.
+        self.assertFalse(store.prune_step(cursor, 2, 400, rows=1))
+        engine.prune_pending = True
         sizes = iter([5000, 5000, 5000, 800, 800])
         calls = []
         original = store.prune
@@ -80,6 +83,10 @@ class UsageServiceTests(unittest.TestCase):
         ):
             engine.fit_storage(cursor)
         self.assertEqual(calls, [2, 1])
+        self.assertIsNone(store.state("prune_pass"))
+        self.assertFalse(engine.prune_pending)
+        # The hourly pass would prune less than this; it is next due in an hour.
+        self.assertGreater(engine.prune_due, u.time.time() + 3500)
         report = store.report("2026-10-17T00:00:00Z", "2026-10-21T00:00:00Z")
         self.assertEqual(report["totals"]["upload_bytes"], 200)
         with unittest.mock.patch.object(engine, "used_bytes", lambda: 5000):
@@ -152,6 +159,34 @@ class UsageServiceTests(unittest.TestCase):
             self.assertEqual(sum(x[field] for x in result["vlans"]), result["totals"][field])
         self.assertEqual(len(result["devices"]), 2)
         self.assertEqual(len(result["vlans"]), 2)
+
+    def test_diagnostics_report_records_from_another_fortigate(self):
+        store = a.Store(":memory:", {**CONFIG, "expected_devid": "FG-FIXTURE"}, INVENTORY)
+        self.addCleanup(store.close)
+        engine = u.Engine(store, fetch=raw_api([]))
+        self.assertNotIn("unscoped_records", engine.diagnostics())
+        with store.db:
+            store.set_state("checkpoint_ns", a.timestamp_ns("2026-10-20T11:59:00Z"))
+        batches = [
+            [record("2026-10-20T12:00:00Z")],
+            [
+                record("2026-10-20T12:01:00Z", sessionid="20", devid="FG-REPLACEMENT"),
+                record("2026-10-20T12:01:30Z", sessionid="21", devid="FG-REPLACEMENT"),
+            ],
+        ]
+        for minute, batch in zip((12, 14), batches):
+            with unittest.mock.patch.object(
+                engine.loki, "read", return_value=(batch, {"requests": 1})
+            ):
+                engine.poll(a.timestamp_ns(f"2026-10-20T{minute}:05:00Z") / a.NS)
+        details = engine.diagnostics()
+        self.assertEqual((details["in_scope_records"], details["unscoped_records"]), (1, 2))
+        self.assertEqual(details["last_in_scope_ns"], a.timestamp_ns("2026-10-20T12:00:00Z"))
+        self.assertEqual(details["last_unscoped_ns"], a.timestamp_ns("2026-10-20T12:01:30Z"))
+        self.assertEqual(
+            (details["last_unscoped_devid"], details["last_unscoped_vd"]),
+            ("FG-REPLACEMENT", "root"),
+        )
 
     def test_malformed_input_is_quarantined_without_stalling_valid_records(self):
         store = a.Store(":memory:", CONFIG, INVENTORY)

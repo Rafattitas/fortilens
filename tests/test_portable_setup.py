@@ -50,6 +50,20 @@ class PortableSetupTests(unittest.TestCase):
             }
         )
 
+    def test_every_pinned_image_has_a_recorded_version(self):
+        # The template pins images by digest alone; the record names each version.
+        record = (ROOT / "docs/development/REPOSITORY_GOVERNANCE.md").read_text(encoding="utf-8")
+        services = setup.load(ROOT / "portable/templates/compose.json")["services"]
+        for name, service in services.items():
+            repository, _, digest = service["image"].partition("@")
+            with self.subTest(service=name):
+                self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+                rows = [line for line in record.splitlines() if "`" + digest + "`" in line]
+                self.assertEqual(len(rows), 1, "Record the version of " + service["image"])
+                cells = [cell.strip() for cell in rows[0].strip("|").split("|")]
+                self.assertEqual(cells[:2], ["`" + name + "`", "`" + repository + "`"])
+                self.assertTrue(cells[2])
+
     def test_generated_installation_has_one_matching_target_and_private_token(self):
         with tempfile.TemporaryDirectory() as parent:
             output = Path(parent) / "site"

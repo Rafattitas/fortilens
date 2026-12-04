@@ -121,6 +121,67 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(next(x for x in checks if x["id"] == "accounting_lag")["status"], "WARN")
         self.assertNotIn("SECRET", json.dumps(checks))
 
+    def processing(self, **values):
+        return {
+            "last_attempt": NOW - 10,
+            "last_poll_ok": True,
+            "processing_lag_seconds": 5,
+            "inventory_available": True,
+            "source_identity_bound": True,
+            "loki_timestamps_at_receipt": True,
+            "last_delivery_ns": (NOW - 20) * 10**9,
+            **values,
+        }
+
+    def accounting(self, details):
+        return {x["id"]: x for x in doctor.accounting_checks(details, NOW, 300)}
+
+    def test_logs_only_from_another_fortigate_or_vdom_are_named(self):
+        # After a replacement or an HA failover, the unit logs another serial.
+        details = self.processing(
+            in_scope_records=500,
+            unscoped_records=40,
+            last_in_scope_ns=(NOW - 7200) * 10**9,
+            last_unscoped_ns=(NOW - 20) * 10**9,
+            last_unscoped_devid="FG-REPLACEMENT",
+            last_unscoped_vd="root",
+        )
+        checks = self.accounting(details)
+        item = checks["accounting_scope"]
+        self.assertEqual((item["status"], item["code"]), ("WARN", "accounting_source_mismatch"))
+        self.assertIn("(serial FG-REPLACEMENT, VDOM root)", item["message"])
+        self.assertIn("reviewed migration", item["action"])
+        self.assertEqual(checks["accounting_delivery"]["status"], "PASS")
+        details.update(in_scope_records=0, last_in_scope_ns=None, last_unscoped_devid="bad id")
+        details["last_unscoped_vd"] = "guest"
+        item = self.accounting(details)["accounting_scope"]
+        self.assertEqual(item["status"], "WARN")
+        self.assertIn("(VDOM guest)", item["message"])
+        self.assertNotIn("bad id", json.dumps(item))
+        # Logs from the configured FortiGate within the hour pass; others are noted.
+        details["last_in_scope_ns"] = (NOW - 600) * 10**9
+        item = self.accounting(details)["accounting_scope"]
+        self.assertEqual((item["status"], item["code"]), ("PASS", "accounting_scope_ok"))
+        self.assertIn("40 record(s) from another FortiGate or VDOM", item["message"])
+        # Not checked without these counts, or while no log is arriving.
+        self.assertNotIn("accounting_scope", self.accounting(self.processing()))
+        details.update(last_delivery_ns=(NOW - 7200) * 10**9, last_in_scope_ns=None)
+        self.assertNotIn("accounting_scope", self.accounting(details))
+
+    def test_the_last_engine_error_is_shown_and_the_storage_limit_fails(self):
+        details = self.processing(last_poll_ok=False, last_error="accounting_storage_limit")
+        poll = self.accounting(details)["accounting_poll"]
+        self.assertEqual((poll["status"], poll["code"]), ("FAIL", "accounting_storage_limit"))
+        self.assertIn("Accounting Database Limit", poll["action"])
+        details["last_error"] = "timeout"
+        poll = self.accounting(details)["accounting_poll"]
+        self.assertEqual(poll["status"], "WARN")
+        self.assertIn("Last error: timeout.", poll["message"])
+        for error in ("not_started", "SECRET with spaces", None):
+            details["last_error"] = error
+            poll = self.accounting(details)["accounting_poll"]
+            self.assertNotIn("Last error", poll["message"])
+
     def test_reporting_auth_failure_is_not_fortigate_auth_failure(self):
         config = {**CONFIG, "accounting_enabled": True}
 

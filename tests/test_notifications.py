@@ -32,6 +32,22 @@ def vector(*rows):
     return [{"metric": metric, "value": [0, str(value)]} for metric, value in rows]
 
 
+def states(*rows):
+    """Health-check state series: one up and one down series per (line, check, state)."""
+    out = []
+    for metric, state in rows:
+        for name in ("up", "down"):
+            out.append({"metric": {**metric, "state": name}, "value": [0, str(int(state == name))]})
+    return out
+
+
+def checked(alive, expr):
+    """A range of up shares as the up query; the rest of each interval as the down query."""
+    if 'state="up"' in expr:
+        return alive
+    return [[t, str(1 - float(v))] for t, v in alive]
+
+
 class SettingsTests(unittest.TestCase):
     def test_defaults_are_off_and_complete(self):
         c = settings()
@@ -451,6 +467,11 @@ class DeliveryTests(unittest.TestCase):
             ),
             (OSError("network down"), "telegram_unreachable"),
             (json.dumps({"ok": False}).encode(), "telegram_rejected"),
+            # Too many messages is temporary: queued and sent again, not dropped.
+            (
+                urllib.error.HTTPError("https://api.telegram.org", 429, "Too Many", {}, None),
+                "telegram_busy",
+            ),
         ):
             with self.subTest(code=code), self.assertRaises(n.DeliveryError) as raised:
                 n.send_telegram(TOKEN, "-1001234", "hello", opener=Opener(result))
@@ -504,6 +525,63 @@ class DeliveryTests(unittest.TestCase):
             n.send_email(c, "secret", "Subject", "Body", smtp=Smtp)
         self.assertEqual(raised.exception.code, "email_auth")
 
+    def test_email_tells_temporary_refusals_from_permanent_ones(self):
+        c = settings(
+            email={
+                "enabled": True,
+                "host": "smtp.example.com",
+                "sender": "a@example.com",
+                "to": ["b@example.com", "c@example.com"],
+            }
+        )
+
+        class Client:
+            outcome = None
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def starttls(self, context):
+                pass
+
+            def send_message(self, message):
+                if isinstance(Client.outcome, Exception):
+                    raise Client.outcome
+                return Client.outcome
+
+        class Smtp:
+            SMTP = Client
+            SMTP_SSL = Client
+
+        greylisted = {"b@example.com": (450, b"later"), "c@example.com": (451, b"later")}
+        # Nobody received it, and one valid address was only greylisted: retry.
+        mixed = {"b@example.com": (450, b"later"), "c@example.com": (550, b"no")}
+        unknown = {"b@example.com": (550, b"no"), "c@example.com": (553, b"no")}
+        for outcome, code in (
+            (smtplib.SMTPRecipientsRefused(greylisted), "email_deferred"),
+            (smtplib.SMTPRecipientsRefused(mixed), "email_deferred"),
+            (smtplib.SMTPRecipientsRefused(unknown), "email_rejected"),
+            (smtplib.SMTPSenderRefused(421, b"busy", "a@example.com"), "email_deferred"),
+            (smtplib.SMTPDataError(554, b"spam"), "email_rejected"),
+            ({"c@example.com": (550, b"no")}, "email_partial"),
+        ):
+            Client.outcome = outcome
+            with self.subTest(code=code), self.assertRaises(n.DeliveryError) as raised:
+                n.send_email(c, "", "Subject", "Body", smtp=Smtp)
+            self.assertEqual(raised.exception.code, code)
+            self.assertIn(code, n.MESSAGES)
+        self.assertTrue({"email_deferred", "telegram_busy"} <= n.RETRYABLE)
+        # A partial refusal is not sent again: the others already have it.
+        self.assertNotIn("email_partial", n.RETRYABLE)
+        Client.outcome = {}
+        n.send_email(c, "", "Subject", "Body", smtp=Smtp)
+
     def test_secret_file_keeps_only_known_keys(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "notify"
@@ -522,11 +600,11 @@ class SignalTests(unittest.TestCase):
     def query(self, overrides=None):
         data = {
             'up{job="fortigate"}': vector(({"job": "fortigate"}, 1)),
-            'fortigate_virtual_wan_status{state="up"}': vector(
-                ({"interface": "internal3", "sla": "google"}, 1),
-                ({"interface": "internal3", "sla": "ping1"}, 1),
-                ({"interface": "wan2", "sla": "google"}, 0),
-                ({"interface": "wan2", "sla": "ping1"}, 0),
+            n.LINE_STATE_QUERY: states(
+                ({"interface": "internal3", "sla": "google"}, "up"),
+                ({"interface": "internal3", "sla": "ping1"}, "up"),
+                ({"interface": "wan2", "sla": "google"}, "down"),
+                ({"interface": "wan2", "sla": "ping1"}, "down"),
             ),
             "loss": vector(
                 ({"interface": "internal3", "sla": "google"}, 24),
@@ -687,9 +765,9 @@ class SummaryAndDeviceTests(unittest.TestCase):
         }
         data = {
             'up{job="fortigate"}': vector(({"job": "fortigate"}, 1)),
-            'fortigate_virtual_wan_status{state="up"}': vector(
-                ({"interface": "internal3", "sla": "google"}, 1),
-                ({"interface": "internal3", "sla": "ping"}, 0),
+            n.LINE_STATE_QUERY: states(
+                ({"interface": "internal3", "sla": "google"}, "up"),
+                ({"interface": "internal3", "sla": "ping"}, "down"),
             ),
         }
 
@@ -716,6 +794,36 @@ class SummaryAndDeviceTests(unittest.TestCase):
         self.assertIs(s["checks_disagree"]["bad"], True)
         self.assertIn("google up, ping down", s["checks_disagree"]["text"])
         self.assertIs(s["line_down"]["bad"], False)
+
+    def test_lines_outside_a_check_or_disabled_are_not_down(self):
+        site = {"confirmed_wan_interfaces": ["internal3", "wan2", "internal5"], "sla": "google"}
+        data = {
+            'up{job="fortigate"}': vector(({"job": "fortigate"}, 1)),
+            n.LINE_STATE_QUERY: states(
+                # internal3 is not a member of "ping": that check reports error, not down.
+                ({"interface": "internal3", "sla": "google"}, "up"),
+                ({"interface": "internal3", "sla": "ping"}, "error"),
+                ({"interface": "wan2", "sla": "google"}, "down"),
+                ({"interface": "wan2", "sla": "ping"}, "error"),
+                # A member turned off in SD-WAN.
+                ({"interface": "internal5", "sla": "google"}, "disable"),
+                ({"interface": "internal5", "sla": "ping"}, "disable"),
+            ),
+        }
+
+        def query(expr):
+            return data.get(expr, [])
+
+        s = {
+            (x["rule"], x["subject"]): x["bad"]
+            for x in n.line_signals(
+                query, site, delay_baseline={}, traffic_baseline={}, at_work=True
+            )
+        }
+        self.assertIs(s[("line_down", "internal3")], False)
+        self.assertIsNone(s[("checks_disagree", "internal3")])
+        self.assertIs(s[("line_down", "wan2")], True)
+        self.assertIsNone(s[("line_down", "internal5")])
 
     def test_a_device_filling_a_line_is_named_and_closes_when_it_stops(self):
         site = {"wan_speeds": {"internal3": {"down_mbps": 35, "up_mbps": 5}}}
@@ -784,7 +892,7 @@ class ReportTests(unittest.TestCase):
 
         def query_range(expr, a, b, s):
             if "status" in expr:
-                return alive
+                return checked(alive, expr)
             if "packet_loss" in expr:
                 return loss if 'sla="google"' in expr else []
             return delay
@@ -807,7 +915,7 @@ class ReportTests(unittest.TestCase):
 
         def query_range(expr, a, b, s):
             queries.append(expr)
-            return alive if "status" in expr else []
+            return checked(alive, expr) if "status" in expr else []
 
         line = n.isp_lines(query_range, ["wan2"], start, start + 100 * step, "google")[0]
         self.assertIn("avg_over_time(fortigate_virtual_wan_status", queries[0])
@@ -820,6 +928,40 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(line["up_pct"], 100 - (0.4 + 0.2))
         _, body, table = n._isp_section(line, CAIRO)
         self.assertEqual(table[1][2], "2 min")
+
+    def test_provider_report_does_not_count_a_disabled_member_as_down(self):
+        step, start = 300, 1_000_000_200
+        # Intervals 20-29: the member was turned off, so no check said up or down.
+        up = [[start + i * step, "0" if 20 <= i < 30 else "1"] for i in range(100)]
+        down = [[start + i * step, "0"] for i in range(100)]
+
+        def query_range(expr, a, b, s):
+            if "status" in expr:
+                return up if 'state="up"' in expr else down
+            return []
+
+        line = n.isp_lines(query_range, ["wan2"], start, start + 100 * step, "google")[0]
+        self.assertEqual(line["outages"], [])
+        self.assertAlmostEqual(line["observed_pct"], 90.0)
+        self.assertAlmostEqual(line["up_pct"], 100.0)
+
+    def test_provider_report_does_not_count_turning_a_member_off_part_way_as_down(self):
+        step, start = 300, 1_000_000_200
+        # Turned off half way through interval 20, back on half way through 30.
+        shares = {20: "0.5", 30: "0.5"}
+        up = [[start + i * step, shares.get(i, "0" if 20 < i < 30 else "1")] for i in range(100)]
+        down = [[start + i * step, "0"] for i in range(100)]
+        # Down for half of interval 60 and up for the rest: a 150-second outage.
+        up[60][1], down[60][1] = "0.5", "0.5"
+
+        def query_range(expr, a, b, s):
+            if "status" in expr:
+                return up if 'state="up"' in expr else down
+            return []
+
+        line = n.isp_lines(query_range, ["wan2"], start, start + 100 * step, "google")[0]
+        self.assertEqual([o["down_seconds"] for o in line["outages"]], [150])
+        self.assertAlmostEqual(line["up_pct"], 100 * (90 - 0.5) / 90)
 
     def test_usage_counted_short_of_the_period_end_says_it_is_incomplete(self):
         start = datetime(2026, 11, 14, tzinfo=CAIRO)
@@ -1037,6 +1179,73 @@ class ServiceReportTests(unittest.TestCase):
         self.assertTrue(u.watched("logs_stopped:", set(), {}))
         # A whole step without any metrics or logs runs and opens nothing.
         self.assertEqual(engine.alert_step(now), [])
+
+    def test_the_heavy_device_alert_reads_live_at_the_time_it_asks(self):
+        from unittest.mock import Mock, patch
+
+        u, engine = self.engine()
+        engine.token_file = "token"
+        engine.config["wan_speeds"] = {"wan1": {"down_mbps": 100, "up_mbps": 20}}
+        clock = [1000.0]
+
+        def slow_rules(now):
+            clock[0] += 15  # an unreachable FortiGate times out
+            return None
+
+        engine.sdwan_rules = slow_rules
+        engine.live = Mock(side_effect=u.ServiceError("reports_busy"))
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        with patch.object(u.time, "monotonic", side_effect=lambda: clock[0]):
+            engine.alert_step(now)
+        # The reading's age counts the time spent before the read.
+        engine.live.assert_called_once_with(now + 15)
+
+    def test_a_report_is_retried_when_usage_is_only_busy(self):
+        from unittest.mock import patch
+
+        u, engine = self.engine()
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        # Busy is temporary: the build fails, so the report waits for its retry.
+        with patch.object(engine, "report", side_effect=u.ServiceError("reports_busy")):
+            with self.assertRaises(u.ServiceError):
+                engine.build_report("daily", now=now)
+            c = settings(telegram={"enabled": True, "chat_id": "-1001234"})
+            engine.send_report("daily", c, {"telegram_bot_token": "x"}, now)
+        self.assertEqual(engine._report_retry["daily"], now + u.REPORT_RETRY_SECONDS)
+        self.assertNotIn("daily", engine.alerts.state["reports"])
+        # A range that cannot be read in time stays a report without usage.
+        with patch.object(engine, "report", side_effect=u.ServiceError("report_scan_too_long")):
+            text = engine.build_report("daily", now=now)["text"]
+        self.assertIn("Recorded usage is unavailable for this period.", text)
+
+    def test_a_report_some_recipients_received_is_not_sent_again(self):
+        from unittest.mock import patch
+
+        u, engine = self.engine()
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        partial = {"channel": "email", "status": "failed", "error": "email_partial"}
+        with patch.object(u.notifications, "deliver_report", return_value=partial) as deliver:
+            engine.send_report("weekly", settings(), {}, now)
+        deliver.assert_called_once()
+        self.assertNotIn("weekly", engine._report_retry)
+        markers = u.notifications.report_markers(now, engine.store.zone())
+        self.assertEqual(engine.alerts.state["reports"]["weekly"], markers["weekly"])
+        # The refusal stays visible in the history.
+        self.assertEqual(engine.alerts.view()["history"][0]["kind"], "report")
+
+    def test_a_report_is_retried_when_applications_are_only_busy(self):
+        from unittest.mock import patch
+
+        u, engine = self.engine()
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        with patch.object(engine, "applications", side_effect=u.ServiceError("reports_busy")):
+            with self.assertRaises(u.ServiceError):
+                engine.build_report("weekly", now=now)
+        # Any other failure still leaves the report without its applications.
+        with patch.object(
+            engine, "applications", side_effect=u.ServiceError("report_scan_too_long")
+        ):
+            self.assertIsNotNone(engine.build_report("weekly", now=now)["text"])
 
 
 if __name__ == "__main__":

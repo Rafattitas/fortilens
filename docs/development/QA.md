@@ -171,8 +171,10 @@ other targets and secret bytes. No live FortiGate writes or TLS
 policy changes are part of these fixtures.
 
 CI additionally runs the actual Ubuntu 24.04/systemd installer twice and exercises
-its real host services. `--installed` acceptance is restricted to a disposable
-Actions VM; never point it at production. Secret/bootstrap output stays private.
+its real host services. `--installed` acceptance deletes the registered project's
+volumes when it ends. It needs a marker file that only the CI workflow writes and
+refuses a project that already has volumes; never point it at production.
+Secret/bootstrap output stays private.
 
 For a labelled synthetic report preview, `python3 tests/support/preview_reports.py`
 serves the page on loopback port 18767. It is not a sample production deployment

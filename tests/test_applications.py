@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -179,6 +180,22 @@ class ApplicationTests(unittest.TestCase):
         self.store.prune("2027-12-01T00:00:00Z", ledger_days=3, summary_days=31)
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM app_daily").fetchone()[0], 0)
 
+    def test_raw_record_scans_stop_in_time_like_reports(self):
+        self.store.ingest(mixed())
+        late = time.monotonic() - 1
+        # Whole days come from the daily table and never scan raw records.
+        self.assertEqual(
+            self.store.applications(*DAY, deadline=late)["totals"]["upload_bytes"], 457
+        )
+        with self.assertRaises(a.ReportTooLarge):
+            self.store.applications("2026-10-20T12:00:30Z", "2026-10-20T13:00:00Z", deadline=late)
+        # In time, the same partial window is answered.
+        self.assertIsNotNone(
+            self.store.applications(
+                "2026-10-20T12:00:30Z", "2026-10-20T13:00:00Z", deadline=time.monotonic() + 60
+            )["totals"]
+        )
+
     def test_older_file_without_summaries_reads_as_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "older.sqlite"
@@ -244,7 +261,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn('data-view="applications"', page)
         # Layout-independent: the page may be reformatted.
         self.assertIn(
-            "['devices','vlans','reports','applications','websites','live'].includes(requestedSection)",
+            "['devices','vlans','reports','applications','websites','people','live'].includes(requestedSection)",
             re.sub(r"\s+", "", page),
         )
 
@@ -267,7 +284,8 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("'applications'", views)
         self.assertIn("'applications':'/console/?section=applications#applications'", compact)
         self.assertIn(
-            "sectionin('devices','vlans','reports','applications','websites','live')", compact
+            "sectionin('devices','vlans','reports','applications','websites','people','live')",
+            compact,
         )
 
 

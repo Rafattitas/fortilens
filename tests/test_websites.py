@@ -8,6 +8,7 @@ are synthetic.
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "portable"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -68,8 +69,11 @@ class SiteNameTests(unittest.TestCase):
 
 
 class WebsiteTests(unittest.TestCase):
+    storage = None
+
     def store(self, enabled=True):
-        store = a.Store(":memory:", {**CONFIG, "accounting_websites": enabled}, INVENTORY)
+        config = {**CONFIG, "accounting_websites": enabled}
+        store = a.Store(":memory:", config, INVENTORY, storage_format=self.storage)
         self.addCleanup(store.close)
         if enabled:
             with store.db:
@@ -186,13 +190,75 @@ class WebsiteTests(unittest.TestCase):
 
     def test_rows_expire_after_ninety_days_and_links_with_the_ledger(self):
         store = self.store()
-        store.ingest([utm("web.whatsapp.com"), record()])
+        store.ingest([utm("web.whatsapp.com"), record(logid="0000000013")])
         store.prune("2027-01-17T00:00:00Z", ledger_days=3, summary_days=400)
         self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 0)
         self.assertEqual(store.db.execute("SELECT count(*) FROM site_daily").fetchone()[0], 1)
         store.prune("2027-01-19T00:00:00Z", ledger_days=3, summary_days=400)
         self.assertEqual(store.db.execute("SELECT count(*) FROM site_daily").fetchone()[0], 0)
         self.assertEqual(store.db.execute("SELECT count(*) FROM daily").fetchone()[0], 1)
+
+    def test_a_link_stays_while_its_session_keeps_records(self):
+        store = self.store()
+        store.ingest(
+            [
+                utm("web.whatsapp.com"),
+                record(),
+                record("2026-10-20T12:01:00Z", sentdelta="50", rcvddelta="70", duration="120"),
+            ]
+        )
+        # The link's own record expires; the session's traffic records stay.
+        store.prune("2026-10-21T12:00:00Z", ledger_days=1)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 1)
+        # A later hostname for the session does not link it again and count it twice.
+        store.ingest([utm("web.whatsapp.com", at="2026-10-20T12:02:00Z")])
+        self.assertEqual(site_total(store), {"whatsapp.com": (150, 270)})
+        # Later traffic of the session still counts toward its site.
+        later = record("2026-10-20T12:03:00Z", sentdelta="5", rcvddelta="7", duration="240")
+        store.ingest([later])
+        self.assertEqual(site_total(store), {"whatsapp.com": (155, 277)})
+        # An open session keeps its baseline record, and with it its link.
+        store.prune("2027-01-17T00:00:00Z", ledger_days=3, summary_days=400)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 1)
+
+    def test_old_links_are_deleted_a_page_at_a_time(self):
+        store = self.store()
+        records = []
+        for n in range(7):
+            closed = dict(sessionid=str(100 + n), srcport=str(4000 + n))
+            records += [utm("web.whatsapp.com", **closed), record(logid="0000000013", **closed)]
+        # This session stays open, so it keeps a baseline record and its link.
+        records += [utm("web.whatsapp.com"), record()]
+        store.ingest(records)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 8)
+        statements = []
+        store.db.set_trace_callback(statements.append)
+        with mock.patch.object(a, "SITE_LINK_PAGE", 3):
+            store.prune("2027-01-17T00:00:00Z", ledger_days=3, summary_days=400)
+        store.db.set_trace_callback(None)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM session_site").fetchone()[0], 1)
+        # A DELETE that calls a function needs a statement journal of every page
+        # it changes, which outgrew the container's 16 MiB /tmp on a busy site.
+        # Links are deleted a page of row ids at a time or, when the prune
+        # empties a session in steps, by the session: the table's key.
+        deletes = [
+            s for s in statements if s.lstrip().upper().startswith("DELETE FROM SESSION_SITE")
+        ]
+        pages = [s for s in deletes if "rowid IN (" in s]
+        self.assertEqual(len(deletes), 7 if self.storage == "compact" else 3)
+        self.assertEqual(len(pages), 0 if self.storage == "compact" else 3)
+        for statement in deletes:
+            self.assertNotIn("fortilens_session_key", statement)
+            if statement in pages:
+                self.assertLessEqual(len(statement.split("IN (", 1)[1].split(",")), 3)
+            else:
+                self.assertIn("WHERE session=", statement)
+
+
+class CompactWebsiteTests(WebsiteTests):
+    """The same cases on compact storage, which keeps session keys as bytes."""
+
+    storage = "compact"
 
 
 class WebsiteSettingsTests(unittest.TestCase):

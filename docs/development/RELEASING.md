@@ -123,6 +123,8 @@ properties from archive, unit or synthetic Docker checks.
 ## Review and publication sequence
 
 1. Review the focused changes, changelog, source compatibility and dependency pins.
+   Scan the pinned container images by hand, as described under
+   [pinned container images](REPOSITORY_GOVERNANCE.md#pinned-container-images).
 2. Run source CI and the **Release distributions** PR workflow. The latter runs
    for every pull request, including documentation changes that enter the full
    artifact, and retains candidate artifacts for seven days. There are no path

@@ -175,6 +175,8 @@ class Operations(DeviceMixin, HealthMixin, DeploymentMixin):
             raise Problem("revision_conflict", "Save the draft, then send the test.", 409)
         settings = Settings.model_validate(state["settings"])
         c = notifications.validate(settings.notifications.model_dump(mode="json"))
+        if request.channel == "email":
+            self.c.require_bound("smtp_password", state["settings"], state)
         try:
             notifications.send(
                 c,
@@ -201,6 +203,8 @@ class Operations(DeviceMixin, HealthMixin, DeploymentMixin):
             raise Problem("report_unavailable", "The report could not be built.", 503)
         settings = Settings.model_validate(state["settings"])
         c = notifications.validate(settings.notifications.model_dump(mode="json"))
+        if c["email"]["enabled"]:
+            self.c.require_bound("smtp_password", state["settings"], state)
         result = notifications.deliver_report(c, self.c.notify_secrets(), request.kind, report)
         if result["status"] != "delivered":
             code = result.get("error", "not_configured")

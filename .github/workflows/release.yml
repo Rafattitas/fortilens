@@ -96,7 +96,16 @@ jobs:
         shell: bash
         run: |
           cd "$PACKAGED_SOURCE"
-          python -m unittest discover -s tests -v
+          python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          # Dependencies are installed here, so a skip means a test module failed to
+          # import. Only the Git file-list check may skip: the archive has no .git.
+          skipped=$(sed -nE 's/^(OK|FAILED) \(.*skipped=([0-9]+).*/\2/p' "$RUNNER_TEMP/unit.log")
+          expected=$(grep -c "skipped 'Needs the Git checkout" "$RUNNER_TEMP/unit.log" || true)
+          if [ "${skipped:-0}" -gt "$expected" ]; then
+            grep "skipped '" "$RUNNER_TEMP/unit.log" || true
+            echo "::error::Tests were skipped in the packaged run that installs every dependency."
+            exit 1
+          fi
           python tests/support/check_frontend.py
           python tests/integration/integration_stack.py
           python tests/integration/integration_native_host.py
@@ -111,6 +120,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-venv
+      - name: Mark this runner as a disposable test VM
+        if: matrix.scenario == 'ubuntu-installer'
+        # integration_management.py --installed deletes the registered project's
+        # volumes at the end and refuses to run without this marker.
+        run: sudo touch /run/fortilens-disposable-ci-vm
       - name: Bootstrap twice from the packaged executable installer
         if: matrix.scenario == 'ubuntu-installer'
         shell: bash

@@ -76,6 +76,11 @@ REPORT_RETRY_SECONDS = 600
 # Lines Loki stores after the poll has passed them (a restart, a retried push)
 # are found by comparing counts over recent windows and read again.
 LATE_SWEEP_SECONDS = 600
+# A failed hourly prune is tried again after this long, not before every batch.
+PRUNE_RETRY_SECONDS = 600
+# The hourly prune runs in steps of at most about this long, with a batch after
+# each, so processing lag grows by one step instead of the whole prune.
+PRUNE_STEP_SECONDS = 10
 LATE_WINDOW_SECONDS = 1800
 LATE_BUCKET_SECONDS = 300
 # Rules whose subject starts with a WAN line name.
@@ -132,6 +137,11 @@ INTERFACE_ROUTE = "/api/v2/monitor/system/interface"
 LIVE_ROWS = 500
 MIN_STEP_SECONDS = 1
 LIVE_CACHE_SECONDS = 5
+# At most this long behind another Live read (two FortiView reads and a counter sample).
+LIVE_WAIT_SECONDS = 20
+# A shared reading older than this is no longer live: busy instead, so the
+# heavy-device alert never acts on a reading more than a minute old.
+LIVE_SHARE_SECONDS = 60
 
 
 def fv_rows(response):
@@ -170,6 +180,71 @@ INCIDENT_MAX_SECONDS = 12 * 3600
 # Line volume from the interface counters: longest custom period and how long a result is kept.
 VOLUME_MAX_DAYS = 92
 VOLUME_CACHE_SECONDS = 60
+
+
+WAN_SDWAN_METRICS = (
+    "up|fortigate_virtual_wan_status|fortigate_virtual_wan_latency_seconds"
+    "|fortigate_virtual_wan_latency_jitter_seconds|fortigate_virtual_wan_packet_loss_ratio"
+    "|fortigate_virtual_wan_active_sessions"
+)
+WAN_COUNTER_METRICS = (
+    "fortigate_interface_link_up|fortigate_interface_receive_bytes_total"
+    "|fortigate_interface_transmit_bytes_total"
+)
+WAN_COUNTER_POINTS = 20  # the bandwidth estimate uses the newest 20 counter samples
+
+
+def wan_queries(c, seconds, scrape, freshness):
+    """The Prometheus range selectors behind /api/wan.
+
+    Only the WAN lines, the VDOM and the configured health check are read: the
+    rest used to be dropped after parsing, and over 7 days it could be most of
+    a reply large enough to exhaust the worker's memory. Link state and the
+    interface counters are read over a short window, since only their newest
+    samples are used. A missing label reads as empty in PromQL, so a trailing
+    "|" keeps series without that label, as the parser does.
+    """
+    names = c.get("confirmed_wan_interfaces") or c.get("wan_interfaces") or []
+    scope = ',job="fortigate",instance=' + json.dumps(c["fortigate_host"])
+    if c.get("vdom"):
+        scope += ",vdom=~" + json.dumps(re.escape(c["vdom"]) + "|")
+    lines = "|".join(re.escape(n) for n in names)
+    sdwan = scope
+    if names:
+        sdwan += ",interface=~" + json.dumps(lines + "|")
+    if c.get("sla"):
+        sdwan += ",sla=~" + json.dumps(re.escape(c["sla"]) + "|")
+    counters = scope + (",name=~" + json.dumps(lines) if names else "")
+    short = int(min(seconds, WAN_COUNTER_POINTS * scrape + 2 * freshness))
+    return [
+        "{__name__=~" + json.dumps(WAN_SDWAN_METRICS) + sdwan + "}[" + str(seconds) + "s]",
+        "{__name__=~" + json.dumps(WAN_COUNTER_METRICS) + counters + "}[" + str(short) + "s]",
+    ]
+
+
+# Series every working collection returns: interface link state and SD-WAN state.
+CORE_SERIES_QUERY = (
+    'count(fortigate_interface_link_up{job="fortigate"})'
+    ' or count(fortigate_virtual_wan_status{job="fortigate"})'
+)
+
+
+def fortigate_reachable(up, probes, core_series):
+    """Whether the FortiGate API answers, from the exporter's scrape results.
+
+    `up` is 0 when the exporter itself did not answer the scrape. `probe_success`
+    is 0 when any selected probe failed, which can be one optional or
+    permission-limited endpoint while the FortiGate answers everything else;
+    only when no core series arrived either is the FortiGate unreachable.
+    `core_series` is called only then. None means there is no evidence.
+    """
+    if not up and not probes:
+        return None
+    if up and min(up) < 1:
+        return False
+    if probes and min(probes) < 1:
+        return core_series()
+    return True
 
 
 def fortios_support(version):
@@ -554,8 +629,16 @@ class Engine:
         self._diagnostics_cache = None
         self.live_lock = threading.Lock()
         self._live_cache = None
+        self._live_failure = None
         self._interface_sample = None
         self.step_seconds = None
+        # The hourly prune: when its next step is due, whether a pass is under
+        # way, and the time the last finished pass and its longest step took,
+        # lock waits and commits included.
+        self.prune_due = 0
+        self.prune_pending = False
+        self.prune_seconds = None
+        self.prune_longest_step_seconds = None
         self.device = None
         self._device_attempt = None
         self.live_compatibility = None
@@ -659,7 +742,34 @@ class Engine:
             last_failure_seconds=store.state("last_failure_seconds"),
             loki_timestamps_at_receipt=self.config.get("loki_receive_timestamps", False),
         )
+        # Present once a record arrived after this was introduced.
+        details.update(store.state("source_scope") or {})
         return details
+
+    def _note_scope(self, result):
+        """Totals of new records from the configured FortiGate and VDOM and from
+        any other, with the newest other source, kept for doctor.
+
+        Records from another serial number or VDOM, for example after the
+        FortiGate was replaced or an HA cluster failed over to a unit with
+        another serial, are received but never counted. Call inside a write.
+        """
+        inside, outside = result.get("in_scope_records", 0), result.get("unscoped_records", 0)
+        if not inside and not outside:
+            return
+        scope = self.store.state("source_scope") or {}
+        scope["in_scope_records"] = scope.get("in_scope_records", 0) + inside
+        scope["unscoped_records"] = scope.get("unscoped_records", 0) + outside
+        if result.get("last_in_scope_ns") is not None:
+            scope["last_in_scope_ns"] = max(
+                result["last_in_scope_ns"], scope.get("last_in_scope_ns") or 0
+            )
+        other = result.get("last_unscoped")
+        if other and other["record_ns"] >= (scope.get("last_unscoped_ns") or 0):
+            scope["last_unscoped_ns"] = other["record_ns"]
+            scope["last_unscoped_devid"] = other["devid"]
+            scope["last_unscoped_vd"] = other["vd"]
+        self.store.set_state("source_scope", scope)
 
     def inventory(self):
         with self._read_snapshot() as (store, _version):
@@ -672,10 +782,30 @@ class Engine:
         pair of requests. These are FortiGate estimates of current sessions, not
         recorded accounting totals.
         """
-        now = time.time() if now is None else now
-        with self.live_lock:
+        given, asked = now, time.monotonic()
+
+        def after_wait():
+            # A caller's time was read before the wait for the lock; add the wait.
+            return time.time() if given is None else given + (time.monotonic() - asked)
+
+        if not self.live_lock.acquire(timeout=LIVE_WAIT_SECONDS):
+            # Another read is still waiting on the FortiGate. Share its last
+            # result instead of queueing behind it; with none recent, say busy.
+            cached = self._live_cache
+            if cached and after_wait() - cached[0] <= LIVE_SHARE_SECONDS:
+                return json.loads(cached[1])
+            raise ServiceError("reports_busy")
+        try:
+            # Read the time after waiting, so a queued request can use the result
+            # the request ahead of it just stored.
+            now = after_wait()
             if self._live_cache and now - self._live_cache[0] < LIVE_CACHE_SECONDS:
                 return json.loads(self._live_cache[1])
+            # A FortiGate that just failed is not asked again for a few seconds:
+            # several open pages and the alert check would otherwise each wait on it.
+            failed = self._live_failure
+            if failed and 0 <= now - failed[0] < LIVE_CACHE_SECONDS:
+                raise ServiceError(failed[1])
             # FortiView returns rows in session order unless asked; sort_by
             # bandwidth makes a bounded page the busiest sources, not arbitrary ones.
             fixed = {"realtime": "true", "count": str(LIVE_ROWS), "sort_by": "bandwidth"}
@@ -715,11 +845,14 @@ class Engine:
                     "missing_fields": [],
                     "sorted_by_device": None,
                 }
-                raise ServiceError(
+                code = (
                     problems["fortiview"]
                     if problems["fortiview"] in ERROR_CODES
                     else "upstream_unavailable"
                 )
+                self._live_failure = (now, code)
+                raise ServiceError(code)
+            self._live_failure = None
             missing, ordered = check_live_rows(sources or [])
             if not ordered:
                 sources = sorted(sources, key=lambda row: -_bandwidth(row))
@@ -769,6 +902,8 @@ class Engine:
             result["compatibility"] = {**compatibility, "fortios": self.device_summary()}
             self._live_cache = (now, json.dumps(result))
             return result
+        finally:
+            self.live_lock.release()
 
     def device_summary(self):
         device = self.device or {}
@@ -974,10 +1109,17 @@ class Engine:
                 return
             days = self.config.get("accounting_ledger_days", 3)
             summary = self.config.get("accounting_summary_days", 400)
+            pruned = False
             while days > 1 and self.used_bytes() > limit * 0.9:
                 days -= 1
                 self.store.prune(cursor, days, max(days, summary))
+                pruned = True
                 log_failure("accounting_storage_pruned", str(days))
+            if pruned:
+                # Store.prune finished any pass under way and pruned further than
+                # the hourly pass would, which is next due in an hour.
+                self.prune_pending = False
+                self.prune_due = max(self.prune_due, time.time() + 3600)
             if self.used_bytes() > limit:
                 raise ServiceError("accounting_storage_limit")
 
@@ -1030,8 +1172,10 @@ class Engine:
                 with self.store.db:
                     self.store.set_state("last_poll_seconds", now)
                     self.store.set_state("last_batch_records", len(records))
-                    self.store.set_state("last_batch", result)
+                    # How sessions were derived: the tail path, or in full and why.
+                    self.store.set_state("last_batch", {**result, "derive": self.store.last_derive})
                     self.store.set_state("last_query_requests", budget["requests"])
+                    self._note_scope(result)
         else:
             with self.lock, self.store.db:
                 self.store.set_state("last_poll_seconds", now)
@@ -1076,6 +1220,7 @@ class Engine:
                 with self.store.db:
                     found = self.store.state("late_records_found", 0) + result["new_events"]
                     self.store.set_state("late_records_found", found)
+                    self._note_scope(result)
             self._late_seen[a] = held
             reread += 1
         return reread
@@ -1152,8 +1297,39 @@ class Engine:
             result = self._cached(
                 ("websites", version, period, first, last, site, device, vlan),
                 version,
+                # The coverage scan of the first day holds the read lock: it
+                # stops in time and leaves coverage unknown, as reports do.
                 lambda: store.websites(
-                    first, last, now=current, site=site, device=device, vlan=vlan
+                    first,
+                    last,
+                    now=current,
+                    site=site,
+                    device=device,
+                    vlan=vlan,
+                    deadline=time.monotonic() + REPORT_SCAN_SECONDS,
+                ),
+            )
+        result["period"] = period
+        return result
+
+    def people(
+        self, period="today", *, at=None, start=None, end=None, person=None, device=None, vlan=None
+    ):
+        now = datetime.now(timezone.utc).isoformat()
+        with self._read_snapshot() as (store, version):
+            first, last, _ahead = self._bounds(store, period, at, start, end)
+            current = last if at is None and period != "custom" else now
+            result = self._cached(
+                ("people", version, period, first, last, person, device, vlan),
+                version,
+                lambda: store.people(
+                    first,
+                    last,
+                    now=current,
+                    person=person,
+                    device=device,
+                    vlan=vlan,
+                    deadline=time.monotonic() + REPORT_SCAN_SECONDS,
                 ),
             )
         result["period"] = period
@@ -1173,18 +1349,28 @@ class Engine:
     ):
         with self._read_snapshot() as (store, version):
             first, last, _ahead = self._bounds(store, period, at, start, end)
+
+            def compute():
+                # The read lock is held meanwhile: a long raw scan would make
+                # every other report wait, so it stops in time, as reports do.
+                try:
+                    return store.applications(
+                        first,
+                        last,
+                        app=app,
+                        category=category,
+                        device=device,
+                        vlan=vlan,
+                        history=app is not None or category is not None,
+                        deadline=time.monotonic() + REPORT_SCAN_SECONDS,
+                    )
+                except accounting.ReportTooLarge:
+                    raise ServiceError("report_scan_too_long") from None
+
             result = self._cached(
                 ("applications", version, period, first, last, app, category, device, vlan),
                 version,
-                lambda: store.applications(
-                    first,
-                    last,
-                    app=app,
-                    category=category,
-                    device=device,
-                    vlan=vlan,
-                    history=app is not None or category is not None,
-                ),
+                compute,
             )
             result["processing"] = self._snapshot_diagnostics(store, version)
         result["period"] = period
@@ -1201,25 +1387,22 @@ class Engine:
             raise ServiceError("wan_history_window_outside_budget")
         now = time.time()
         c = self.config
+        scrape = max(1, int(c.get("prometheus_scrape_seconds", 60)))
         freshness = max(120, c.get("prometheus_scrape_seconds", 60) * 2)
-        metrics = "up|fortigate_virtual_wan_status|fortigate_virtual_wan_latency_seconds|fortigate_virtual_wan_latency_jitter_seconds|fortigate_virtual_wan_packet_loss_ratio|fortigate_virtual_wan_active_sessions|fortigate_interface_link_up|fortigate_interface_receive_bytes_total|fortigate_interface_transmit_bytes_total"
-        expr = (
-            "{__name__=~"
-            + json.dumps(metrics)
-            + ',job="fortigate",instance='
-            + json.dumps(c["fortigate_host"])
-            + "}["
-            + str(seconds)
-            + "s]"
-        )
-        response = self.fetch(self.prometheus, "/api/v1/query", {"query": expr, "time": str(now)})
-        data = response.get("data") if isinstance(response, dict) else None
-        if (
-            not isinstance(data, dict)
-            or data.get("resultType") != "matrix"
-            or not isinstance(data.get("result"), list)
-        ):
-            raise ServiceError("unexpected_prometheus_response")
+        result = []
+        for expr in wan_queries(c, seconds, scrape, freshness):
+            response = self.fetch(
+                self.prometheus, "/api/v1/query", {"query": expr, "time": str(now)}
+            )
+            data = response.get("data") if isinstance(response, dict) else None
+            if (
+                not isinstance(data, dict)
+                or data.get("resultType") != "matrix"
+                or not isinstance(data.get("result"), list)
+            ):
+                raise ServiceError("unexpected_prometheus_response")
+            result.extend(data["result"])
+        data = {"result": result}
         up = []
         values = defaultdict(lambda: defaultdict(list))
         states = defaultdict(lambda: defaultdict(set))
@@ -1777,6 +1960,9 @@ class Engine:
 
     def alert_step(self, now=None):
         """Evaluate every alert once and send what is due. Collection failures leave alerts unknown."""
+        # The steps before the Live read can block on Prometheus, Loki or the
+        # FortiGate; the Live reading's age must count that time too.
+        started = time.monotonic()
         now = time.time() if now is None else now
         c = self.notification_settings()
         zone = self.store.zone()
@@ -1809,11 +1995,11 @@ class Engine:
                 traffic_baseline=self._traffic_baseline[1],
                 at_work=at_work,
             )
-            up = [
-                float(r["value"][1])
-                for r in query('up{job="fortigate"}') + query('probe_success{job="fortigate"}')
-            ]
-            fortigate_up = None if not up else min(up) >= 1
+            fortigate_up = fortigate_reachable(
+                [float(r["value"][1]) for r in query('up{job="fortigate"}')],
+                [float(r["value"][1]) for r in query('probe_success{job="fortigate"}')],
+                lambda: bool(query(CORE_SERIES_QUERY)),
+            )
         except (ServiceError, OSError, ValueError, KeyError, IndexError, TypeError):
             fortigate_up = None
         limit = self.config.get("accounting_max_bytes")
@@ -1848,7 +2034,7 @@ class Engine:
                     if a["rule"] == "heavy_device"
                 }
                 try:
-                    live = self.live(now)
+                    live = self.live(now + (time.monotonic() - started))
                 except (ServiceError, OSError, ValueError, sqlite3.Error):
                     live = None
                 signals += notifications.device_signals(live, self.config, heavy)
@@ -1882,7 +2068,9 @@ class Engine:
             log_failure("report_failed", safe_error(exc))
             result = {"channel": None, "status": "failed", "error": "report_unavailable"}
             title = notifications.TITLES[kind]
-        if result["status"] == "delivered":
+        # A partly refused email reached the other recipients: sending it again
+        # would repeat it to them, so it counts as sent and the refusal is recorded.
+        if result["status"] == "delivered" or result.get("error") == "email_partial":
             self._report_retry.pop(kind, None)
             with self.alerts.lock:
                 self.alerts.state["reports"][kind] = markers[kind]
@@ -1946,7 +2134,11 @@ class Engine:
         span = {"start": start.isoformat(), "end": end.isoformat()}
         try:
             data["usage"] = self.report("custom", **span)
-        except (ServiceError, ValueError, OSError, sqlite3.Error):
+        except (ServiceError, ValueError, OSError, sqlite3.Error) as exc:
+            # Busy now is not "unavailable for this period": fail the build so the
+            # report is retried later in its window instead of going out without usage.
+            if str(exc) == "reports_busy" or isinstance(exc, sqlite3.OperationalError):
+                raise
             data["usage"] = None
         # How far the logs have been counted: the report says so when it falls short.
         with self.lock:
@@ -1967,7 +2159,10 @@ class Engine:
         else:
             try:
                 data["applications"] = self.applications("custom", **span).get("applications")
-            except (ServiceError, ValueError, OSError, sqlite3.Error):
+            except (ServiceError, ValueError, OSError, sqlite3.Error) as exc:
+                # As for usage: busy now is retried, not sent without applications.
+                if str(exc) == "reports_busy" or isinstance(exc, sqlite3.OperationalError):
+                    raise
                 data["applications"] = None
             try:
                 if kind == "weekly":
@@ -2051,29 +2246,57 @@ class Engine:
                 log_failure("alert_step_failed", safe_error(exc))
             self.stop.wait(60)
 
+    def prune_step(self):
+        """One step of the hourly prune pass; True when no pass is left.
+
+        Each step is its own transaction under the lock, so the batch after it
+        is stored without waiting for the whole pass. A pass a restart
+        interrupted continues with the next step.
+        """
+        with self.lock:
+            cursor = self.store.state("checkpoint_ns")
+            if not cursor:
+                return True
+            finished = self.store.prune_step(
+                cursor,
+                self.config.get("accounting_ledger_days", 3),
+                self.config.get("accounting_summary_days", 400),
+                seconds=PRUNE_STEP_SECONDS,
+            )
+            if finished:
+                # Hand freed space back so the file does not keep its peak size.
+                self.store.reclaim_space()
+            return finished
+
     def run(self):
-        last_metadata, last_prune, last_wan, last_late = 0, 0, 0, 0
+        last_metadata, last_wan, last_late = 0, 0, 0
+        pass_began, steps = 0, []
         while not self.stop.is_set():
             now = time.time()
             caught_up = True
             try:
-                if now - last_prune >= 3600:
+                if now >= self.prune_due:
                     # Retention must keep running when ingestion stops at the
-                    # storage ceiling, so a failed poll cannot skip it.
+                    # storage ceiling, so a failed poll cannot skip it. A pass
+                    # runs one step per loop, with a batch after each.
+                    if not self.prune_pending:
+                        pass_began, steps = now, []
                     try:
-                        with self.lock:
-                            cursor = self.store.state("checkpoint_ns")
-                            if cursor:
-                                self.store.prune(
-                                    cursor,
-                                    self.config.get("accounting_ledger_days", 3),
-                                    self.config.get("accounting_summary_days", 400),
-                                )
-                                # Hand freed space back so the file does not keep its peak size.
-                                self.store.reclaim_space()
-                        last_prune = now
+                        finished = self.prune_step()
+                        steps.append(time.time() - now)
+                        self.prune_pending = not finished
+                        if finished:
+                            self.prune_due = pass_began + 3600
+                            self.prune_seconds = round(sum(steps), 3)
+                            self.prune_longest_step_seconds = round(max(steps), 3)
                     except Exception as exc:
                         log_failure("accounting_prune_failed", safe_error(exc))
+                        # A failed step rolls back. A pass under way stays
+                        # stored and pending, and continues from its last
+                        # committed step. Retrying before every batch left
+                        # almost no time to read new records, so wait a while
+                        # after this attempt ended.
+                        self.prune_due = time.time() + PRUNE_RETRY_SECONDS
                 metadata_interval = (
                     3600
                     if self.store.inventory.get("interfaces")
@@ -2113,11 +2336,13 @@ class Engine:
                     # A full/unavailable database cannot persist its own failure.
                     # Keep in-memory failure evidence and the worker alive.
                     log_failure("accounting_failure_state_unavailable")
-            self.stop.wait(
-                self.config.get("accounting_poll_seconds", 30)
-                if caught_up or not self.last_poll_ok
-                else 0.05
-            )
+            if self.prune_pending and self.last_poll_ok and self.prune_due <= now:
+                wait = 0.05  # the pass's next step, right after this batch
+            elif caught_up or not self.last_poll_ok:
+                wait = self.config.get("accounting_poll_seconds", 30)
+            else:
+                wait = 0.05
+            self.stop.wait(wait)
 
 
 def metric_line(name, value, labels=None):
@@ -2157,6 +2382,11 @@ def metrics(engine):
         "fortilens_accounting_parser_rejections", details.get("parser_rejections", 0)
     )
     output += metric_line("fortilens_accounting_late_rejections", details.get("late_rejections", 0))
+    output += metric_line("fortilens_accounting_prune_pending", int(bool(engine.prune_pending)))
+    output += metric_line("fortilens_accounting_prune_seconds", engine.prune_seconds)
+    output += metric_line(
+        "fortilens_accounting_prune_longest_step_seconds", engine.prune_longest_step_seconds
+    )
     truncated = 0
     for period in ("today", "week", "month"):
         report = engine.report(period)
@@ -2371,6 +2601,17 @@ def handler(engine, password, root):
                         start=value("start"),
                         end=value("end"),
                         site=value("site") or None,
+                        device=value("device") or None,
+                        vlan=value("vlan") or None,
+                    )
+                    return self.send(200, result)
+                if parsed.path == "/api/people":
+                    result = engine.people(
+                        value("period", "today"),
+                        at=value("at"),
+                        start=value("start"),
+                        end=value("end"),
+                        person=value("person") or None,
                         device=value("device") or None,
                         vlan=value("vlan") or None,
                     )

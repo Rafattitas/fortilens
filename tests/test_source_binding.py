@@ -93,5 +93,39 @@ class BindingTests(unittest.TestCase):
                     a.Store.open_readonly(path, config, INVENTORY)
 
 
+class ScopeCountTests(unittest.TestCase):
+    def test_ingest_counts_new_records_from_another_fortigate_or_vdom(self):
+        # A replaced FortiGate, or an HA failover to another unit, logs another serial.
+        for storage_format in (None, "compact"):
+            with self.subTest(storage_format=storage_format):
+                store = a.Store(":memory:", BOUND, INVENTORY, storage_format=storage_format)
+                self.addCleanup(store.close)
+                batch = [
+                    record("2026-10-20T12:00:00Z"),
+                    record("2026-10-20T12:01:00Z", sessionid="20", devid="FG-REPLACEMENT"),
+                    record("2026-10-20T12:02:00Z", sessionid="21", vd="guest"),
+                ]
+                result = store.ingest(batch)
+                self.assertEqual((result["in_scope_records"], result["unscoped_records"]), (1, 2))
+                self.assertEqual(result["last_in_scope_ns"], a.timestamp_ns("2026-10-20T12:00:00Z"))
+                self.assertEqual(
+                    result["last_unscoped"],
+                    {
+                        "record_ns": a.timestamp_ns("2026-10-20T12:02:00Z"),
+                        "devid": "FG-FIXTURE",
+                        "vd": "guest",
+                    },
+                )
+                # A record read again is not counted again.
+                again = store.ingest(batch)
+                self.assertEqual((again["in_scope_records"], again["unscoped_records"]), (0, 0))
+                self.assertIsNone(again["last_unscoped"])
+                # The store keeps no new state or diagnostics; the service keeps totals.
+                self.assertNotIn("unscoped_records", store.diagnostics())
+                self.assertIsNone(store.state("source_scope"))
+                odd = store.ingest([record(sessionid="22", devid="FG X\n")])
+                self.assertIsNone(odd["last_unscoped"]["devid"])
+
+
 if __name__ == "__main__":
     unittest.main()

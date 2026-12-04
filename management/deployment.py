@@ -337,7 +337,10 @@ class DeploymentMixin:
                 _, plan = self.c.plan(request.plan_id)
                 if plan["status"] != "ROLLED_BACK":
                     self.c.restore(request.plan_id)
-                if not plan["previous"]["configured"]:
+                # Start what the installed files describe: the configuration
+                # recorded as applied, never the draft this plan carried.
+                state = self.c.state()
+                if not state["configured"]:
                     # No original stack exists on a failed first install: stop
                     # only this registered project's services; retain all files/data.
                     self.docker.run(
@@ -352,7 +355,7 @@ class DeploymentMixin:
                         applied_revision=self.c.state().get("applied_revision"),
                     )
                     return
-                s = Settings.model_validate(plan["previous"]["settings"])
+                s = Settings.model_validate(state["applied"])
                 enabled, disabled = enabled_services(s, self.c.compose())
                 self.docker.start(enabled, disabled)
                 self.docker.ready(enabled)
