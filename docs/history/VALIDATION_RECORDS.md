@@ -612,3 +612,44 @@ Not verified: a pass at the site's busiest hours (these removed evening hours
 of 30 November); a pass over a backlog of several hours; a step that fails on
 live traffic; and the legacy ledger, which still prunes in one transaction, on
 a live site.
+
+## Review fixes on the test installation, 2026-12-04
+
+The prune in steps (`1a27c77`) ran through the working hours of 4 December, a
+Friday with light ingest at the site: eight passes from 07:34 to 14:36 UTC took
+67 to 129 seconds each, the longest step 6.2 to 8.4 seconds, and the hourly
+peak of `fortilens_accounting_processing_lag_seconds` stayed at 0.59 to 0.66
+minutes. No error or failed prune was logged.
+
+`fcb0a9b`, the fixes of a full review of the branch, was then installed as
+release candidate rc.8 at 17:01 UTC, and `02d1e53`, the fixes a second review
+of those fixes found, as rc.9 at 22:18 UTC, both with
+`sudo ./install.sh --upgrade` on the same test installation. Both upgrades
+finished without error. After rc.9 every container was up and the portal and
+accounting containers healthy; the health endpoint, People and Websites for
+today and the week, a chosen person and a chosen website, and Live usage all
+answered (the week's Websites in 1.4 seconds, the rest in under 0.3 seconds);
+the console answered on its HTTPS address and refused its API and login page
+without a password (401); its certificate is valid until November 2027; and
+the services logged no error in the first minutes. The processing lag was
+13 seconds, with a peak of 20 seconds over the 15 minutes after the upgrade.
+
+Checks on `02d1e53`: Ruff, formatting, the repository check and the frontend
+script check passed. Of 898 unit tests, with Node.js for the report page
+tests, only `test_installer_flow_matches_the_recorded_results` failed, in its
+11 scenarios: it fails the same way on `main` on a host that has a FortiLens
+helper key of its own, as this test server does. `tools/release.py build` and
+`verify` passed for v0.7.4-rc.9 (243 files in the full archive, 28 in the
+portable one). 35 mutations of the mail password binding were each caught by
+at least one test. Eight review rounds of the mail password changes, each by
+three independent reviewers, converged on recording which mail server the
+stored password was entered for, instead of inferring it; the last round
+found nothing. A separate review of the other changes found that in Recent
+5 minutes the Websites and People titles kept the previous selection and Clear
+did nothing; this predated the branch and was fixed with tests.
+
+Not verified: a pass in steps with busy ingest and heavy deletion on a
+working day; the demo browser check, left to CI; and rolling back an older
+plan than the latest from the history, which can still leave a later plan's
+mail password for the accounting service to send to the restored mail server
+(it predates the branch and is not changed here).
