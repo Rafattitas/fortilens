@@ -72,7 +72,18 @@ class PlansMixin:
             if not self.compose():
                 c = self._fresh_candidate(stage, settings, files)
             if NOTIFY_SECRET in files or any(pending.get(k) for k in NOTIFY_KEYS):
+                from .configuration import destination  # configuration imports this module
+
                 merged = {k: v for k, v in self.notify_secrets().items() if v}
+                mail = destination(state["settings"], "smtp_password")
+                if pending.get("smtp_password") and (
+                    list(pending.get("smtp_password_for") or mail) != mail
+                ):
+                    # Typed for another mail server, and saved only because this
+                    # draft never sends it (no login or no server). Stored, it would
+                    # count as entered for this server once applied; it replaced the
+                    # old one, so neither stays.
+                    merged.pop("smtp_password", None)
                 files[NOTIFY_SECRET] = (json.dumps(merged) + "\n").encode()
             if self.compose() and "ca" in pending and pending["ca"]:
                 files["secrets/web-fortigate-ca.pem"] = pending["ca"].encode()
@@ -361,6 +372,19 @@ class PlansMixin:
                 applied=previous.get("applied"),
                 applied_revision=previous.get("applied_revision"),
             )
+            # A first install's files are all kept, so its stored secrets are still
+            # the ones entered for its servers. A later plan rolled back to those
+            # kept files hands their binding back. The next apply clears this.
+            retained = None
+            if previous.get("applied") is None:
+                if all(row["before"] is None for row in plan["files"]):
+                    retained = plan["settings"]
+                else:
+                    retained = previous.get("retained")
+            if retained is None:
+                state.pop("retained", None)
+            else:
+                state["retained"] = retained
             atomic(self.state_path, state)
             # Do not record a completed rollback before its configuration state
             # is durable. A failed state write keeps the plan recoverable.
@@ -408,6 +432,7 @@ class PlansMixin:
             state.update(
                 configured=True, applied_revision=plan["revision"], applied=plan["settings"]
             )
+            state.pop("retained", None)
             plan["status"] = "APPLIED"
             atomic(folder / "plan.json", plan)
             atomic(self.state_path, state)

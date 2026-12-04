@@ -335,7 +335,13 @@ class ReportRouteContractTests(unittest.TestCase):
         service = (self.ROOT / "portable/usage_service.py").read_text(encoding="utf-8")
         gateway = (self.ROOT / "portable/portal.py").read_text(encoding="utf-8")
         called = set(re.findall(r"route === '(/api/[a-z/_-]+)'", page))
-        self.assertIn("/api/report", called)
+        # The calls themselves, also those split over lines, not only the routes
+        # whose replies the page checks.
+        called |= set(
+            re.findall(r"\b(?:api|requestJSON|sessionAction)\(\s*'(/api/[a-z/_-]+)", page)
+        )
+        for route in ("/api/report", "/api/inventory", "/api/diagnostics", "/api/wan/volume"):
+            self.assertIn(route, called)
         for route in sorted(called):
             with self.subTest(route=route):
                 if route in self.GATEWAY_ROUTES:

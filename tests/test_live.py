@@ -283,15 +283,26 @@ class LiveTests(unittest.TestCase):
                 engine.live(now=106.0)
             self.assertGreater(len(calls), asked)
             # While another read holds the FortiGate, a waiting page gets the last
-            # result, or "busy" when there is none, instead of queueing behind it.
-            engine._live_cache = (50.0, json.dumps({"id": "last"}))
+            # result, or "busy" when there is none recent, instead of queueing behind it.
+            engine._live_cache = (150.0, json.dumps({"id": "last"}))
             with mock.patch.object(u, "LIVE_WAIT_SECONDS", 0.01):
                 engine.live_lock.acquire()
                 try:
                     self.assertEqual(engine.live(now=200.0), {"id": "last"})
+                    # A reading from before an outage is not shared: the
+                    # heavy-device alert must not act on it.
+                    engine._live_cache = (50.0, json.dumps({"id": "old"}))
+                    with self.assertRaisesRegex(u.ServiceError, "reports_busy"):
+                        engine.live(now=200.0)
                     engine._live_cache = None
                     with self.assertRaisesRegex(u.ServiceError, "reports_busy"):
                         engine.live(now=200.0)
+                    # A caller's time was read before the wait: the wait counts
+                    # toward the reading's age.
+                    engine._live_cache = (150.0, json.dumps({"id": "last"}))
+                    with mock.patch.object(u.time, "monotonic", side_effect=[1000.0, 1015.0]):
+                        with self.assertRaisesRegex(u.ServiceError, "reports_busy"):
+                            engine.live(now=200.0)
                 finally:
                     engine.live_lock.release()
 

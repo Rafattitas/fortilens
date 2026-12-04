@@ -9,6 +9,7 @@ are synthetic.
 import json
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -206,6 +207,23 @@ class PeopleTests(unittest.TestCase):
         self.assertIsNone(after["summary"]["internet_bytes"])
         self.assertIsNone(after["summary"]["coverage"])
         self.assertEqual(totals(store), {"j.rivera": (100, 200)})
+
+    def test_first_day_coverage_past_the_deadline_is_unknown(self):
+        store = self.store()
+        store.ingest(
+            [
+                record("2026-10-20T10:00:00Z", sessionid="5", srcport="1000"),
+                record(user="j.rivera"),
+            ]
+        )
+        # The raw scan of the first day stops in time; people still list.
+        result = store.people(*DAY, now=LATER, deadline=time.monotonic() - 1)
+        self.assertIsNone(result["summary"]["internet_bytes"])
+        self.assertIsNone(result["summary"]["coverage"])
+        self.assertEqual(totals(store), {"j.rivera": (100, 200)})
+        # A deadline that is not reached changes nothing.
+        result = store.people(*DAY, now=LATER, deadline=time.monotonic() + 60)
+        self.assertEqual(result["summary"]["internet_bytes"], 300)
 
     def test_periods_are_whole_days(self):
         store = self.store()

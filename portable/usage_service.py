@@ -139,6 +139,9 @@ MIN_STEP_SECONDS = 1
 LIVE_CACHE_SECONDS = 5
 # At most this long behind another Live read (two FortiView reads and a counter sample).
 LIVE_WAIT_SECONDS = 20
+# A shared reading older than this is no longer live: busy instead, so the
+# heavy-device alert never acts on a reading from before a FortiGate outage.
+LIVE_SHARE_SECONDS = 60
 
 
 def fv_rows(response):
@@ -779,18 +782,23 @@ class Engine:
         pair of requests. These are FortiGate estimates of current sessions, not
         recorded accounting totals.
         """
-        given = now
+        given, asked = now, time.monotonic()
+
+        def after_wait():
+            # A caller's time was read before the wait for the lock; add the wait.
+            return time.time() if given is None else given + (time.monotonic() - asked)
+
         if not self.live_lock.acquire(timeout=LIVE_WAIT_SECONDS):
             # Another read is still waiting on the FortiGate. Share its last
-            # result instead of queueing behind it; with none yet, say busy.
+            # result instead of queueing behind it; with none recent, say busy.
             cached = self._live_cache
-            if cached:
+            if cached and after_wait() - cached[0] <= LIVE_SHARE_SECONDS:
                 return json.loads(cached[1])
             raise ServiceError("reports_busy")
         try:
             # Read the time after waiting, so a queued request can use the result
             # the request ahead of it just stored.
-            now = time.time() if given is None else given
+            now = after_wait()
             if self._live_cache and now - self._live_cache[0] < LIVE_CACHE_SECONDS:
                 return json.loads(self._live_cache[1])
             # A FortiGate that just failed is not asked again for a few seconds:
@@ -1289,8 +1297,16 @@ class Engine:
             result = self._cached(
                 ("websites", version, period, first, last, site, device, vlan),
                 version,
+                # The coverage scan of the first day holds the read lock: it
+                # stops in time and leaves coverage unknown, as reports do.
                 lambda: store.websites(
-                    first, last, now=current, site=site, device=device, vlan=vlan
+                    first,
+                    last,
+                    now=current,
+                    site=site,
+                    device=device,
+                    vlan=vlan,
+                    deadline=time.monotonic() + REPORT_SCAN_SECONDS,
                 ),
             )
         result["period"] = period
@@ -1307,7 +1323,13 @@ class Engine:
                 ("people", version, period, first, last, person, device, vlan),
                 version,
                 lambda: store.people(
-                    first, last, now=current, person=person, device=device, vlan=vlan
+                    first,
+                    last,
+                    now=current,
+                    person=person,
+                    device=device,
+                    vlan=vlan,
+                    deadline=time.monotonic() + REPORT_SCAN_SECONDS,
                 ),
             )
         result["period"] = period
@@ -2043,7 +2065,9 @@ class Engine:
             log_failure("report_failed", safe_error(exc))
             result = {"channel": None, "status": "failed", "error": "report_unavailable"}
             title = notifications.TITLES[kind]
-        if result["status"] == "delivered":
+        # A partly refused email reached the other recipients: sending it again
+        # would repeat it to them, so it counts as sent and the refusal is recorded.
+        if result["status"] == "delivered" or result.get("error") == "email_partial":
             self._report_retry.pop(kind, None)
             with self.alerts.lock:
                 self.alerts.state["reports"][kind] = markers[kind]
@@ -2132,7 +2156,10 @@ class Engine:
         else:
             try:
                 data["applications"] = self.applications("custom", **span).get("applications")
-            except (ServiceError, ValueError, OSError, sqlite3.Error):
+            except (ServiceError, ValueError, OSError, sqlite3.Error) as exc:
+                # As for usage: busy now is retried, not sent without applications.
+                if str(exc) == "reports_busy" or isinstance(exc, sqlite3.OperationalError):
+                    raise
                 data["applications"] = None
             try:
                 if kind == "weekly":

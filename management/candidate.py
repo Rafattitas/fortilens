@@ -475,12 +475,18 @@ class CandidateMixin:
 
     def _patch_token_file(self, p):
         # Keep the actual worker's token file, rather than assuming a template path.
+        # It must hold the token the exporter is given: a new one, or the stored
+        # one when this file was left behind with another. A matching file is
+        # left alone, so it does not restart the worker.
         secret = p.compose.get("secrets", {}).get("fortigate_api_token", {})
-        if secret.get("file") and load(self.secret_path, {}).get("token"):
-            path = Path(secret["file"])
-            path = path if path.is_absolute() else self.root / path
-            path = guarded(self.root, path.relative_to(self.root))
-            p.files[str(path.relative_to(self.root))] = (self.token() + "\n").encode()
+        if not secret.get("file"):
+            return
+        path = Path(secret["file"])
+        path = path if path.is_absolute() else self.root / path
+        path = guarded(self.root, path.relative_to(self.root))
+        data = (self.token() + "\n").encode()
+        if load(self.secret_path, {}).get("token") or (path.exists() and path.read_bytes() != data):
+            p.files[str(path.relative_to(self.root))] = data
 
     def _patch_published_ports(self, p):
         """Grafana and accounting ports, and a Grafana root URL that names the old port."""

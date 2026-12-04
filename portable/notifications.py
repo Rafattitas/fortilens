@@ -253,8 +253,10 @@ def send_email(c, password, subject, text, *, smtp=smtplib, timeout=20, html_bod
         raise DeliveryError("email_auth") from None
     # 4xx replies (greylisting, a full mailbox, too many connections) are temporary.
     except smtplib.SMTPRecipientsRefused as exc:
+        # Nobody received it, so a retry repeats it to no one: one temporary
+        # refusal (a greylisted valid address next to a mistyped one) is enough.
         codes = [code for code, _ in exc.recipients.values()]
-        temporary = bool(codes) and all(400 <= code < 500 for code in codes)
+        temporary = any(400 <= code < 500 for code in codes)
         raise DeliveryError("email_deferred" if temporary else "email_rejected") from None
     except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
         raise DeliveryError(
@@ -1096,11 +1098,16 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
         )
         up_share = {int(float(t)): float(v) for t, v in alive}
         down_share = {int(float(t)): float(v) for t, v in dead}
-        values = {
-            t: up_share.get(t, 0.0)
+        # The part of each interval in which a check said up or down. A member
+        # turned off or on part way through is unobserved for the rest of it.
+        observed = {
+            t: min(1.0, up_share.get(t, 0.0) + down_share.get(t, 0.0))
             for t in set(up_share) | set(down_share)
             if up_share.get(t, 0.0) > 0 or down_share.get(t, 0.0) > 0
         }
+        # Up as a share of the observed time, and the share of the interval it was down.
+        values = {t: min(1.0, up_share.get(t, 0.0) / o) for t, o in observed.items()}
+        downtime = {t: o - min(up_share.get(t, 0.0), o) for t, o in observed.items()}
         lost = {int(float(t)): float(v) for t, v in loss}
         late = {int(float(t)): float(v) for t, v in delay}
         times = sorted(values)
@@ -1118,7 +1125,7 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
                 run = [t] if t is not None and flag(t) else []
             return found
 
-        outages = runs(lambda t: values[t] < 1, 2 * 60, lambda t: (1 - values[t]) * step)
+        outages = runs(lambda t: downtime[t] > 0, 2 * 60, lambda t: downtime[t] * step)
         degraded = runs(lambda t: values[t] >= 1 and lost.get(t, 0) >= 5, 20 * 60)
         up = [t for t in times if values[t] >= 1]
         up_loss = [lost[t] for t in up if t in lost]
@@ -1127,7 +1134,9 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
             {
                 "interface": name,
                 "observed_pct": 100 * len(times) / expected,
-                "up_pct": 100 * sum(min(1.0, values[t]) for t in times) / len(times)
+                "up_pct": 100
+                * sum(observed[t] - downtime[t] for t in times)
+                / sum(observed.values())
                 if times
                 else None,
                 "avg_loss_pct": statistics.fmean(up_loss) if up_loss else None,

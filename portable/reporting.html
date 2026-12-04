@@ -2413,7 +2413,7 @@ function signedOut() {
     'usageLine'
   ])
     delete state[key];
-  for (const id of ['apps-search', 'sites-search', 'people-search']) $(id).value = '';
+  for (const id of ['search', 'apps-search', 'sites-search', 'people-search']) $(id).value = '';
   clearApplications();
   clearWebsites();
   clearPeople();
@@ -3632,7 +3632,10 @@ async function loadWebsites() {
 }
 function renderWebsites(r) {
   state.sitesReport = r;
+  // Names come from the reply, not the selection: while another site's reply is
+  // loading, a redraw must not put this one's devices under that name.
   const s = siteSelection(),
+    named = r.site || undefined,
     sum = r.summary,
     total = sum.total_bytes || 0,
     coverage = sum.coverage;
@@ -3679,8 +3682,8 @@ function renderWebsites(r) {
     ),
     stat(
       'Devices',
-      s.site ? number(r.devices.length) : '—',
-      s.site ? 'that used ' + s.site : 'Select a website to list its devices'
+      named ? number(r.devices.length) : '—',
+      named ? 'that used ' + named : 'Select a website to list its devices'
     )
   );
   const needle = $('sites-search').value.trim().toLowerCase(),
@@ -3703,7 +3706,7 @@ function renderWebsites(r) {
       element('td', bytes(x.total_bytes), 'number'),
       element('td', percent(x.total_bytes, total), 'number')
     );
-    if (x.site === s.site) tr.classList.add('sel');
+    if (x.site === named) tr.classList.add('sel');
     labelRow(tr, ['Website', 'Devices', 'Download', 'Upload', 'Total', 'Share']);
     $('sites-body').append(tr);
   }
@@ -3717,9 +3720,9 @@ function renderWebsites(r) {
       (r.truncated ? '; only the largest ' + number(r.sites.length) + ' are listed' : '')
     : '';
   $('sites-clear').hidden = !s.site;
-  $('sites-title').textContent = s.site || 'Websites';
-  $('sites-devices-block').hidden = !s.site;
-  $('sites-devices-title').textContent = s.site ? 'Devices that used ' + s.site : 'Devices';
+  $('sites-title').textContent = named || 'Websites';
+  $('sites-devices-block').hidden = !named;
+  $('sites-devices-title').textContent = named ? 'Devices that used ' + named : 'Devices';
   $('sites-devices').replaceChildren();
   for (const d of r.devices) {
     const tr = element('tr'),
@@ -3791,7 +3794,10 @@ function seenText(ns) {
 }
 function renderPeople(r) {
   state.peopleReport = r;
+  // Names come from the reply, not the selection: while another person's reply
+  // is loading, a redraw must not put this one's devices under that name.
   const s = peopleSelection(),
+    named = r.person || undefined,
     sum = r.summary,
     total = sum.total_bytes || 0,
     coverage = sum.coverage;
@@ -3816,7 +3822,7 @@ function renderPeople(r) {
     );
   $('people-note').hidden = !notes.length;
   $('people-note').textContent = notes.join(' ');
-  const selected = s.person ? r.people.find(x => x.person === s.person) : null;
+  const selected = named ? r.people.find(x => x.person === named) : null;
   $('people-stats').replaceChildren(
     stat(
       'Usage with a known person',
@@ -3834,9 +3840,9 @@ function renderPeople(r) {
     ),
     stat(
       'Devices',
-      s.person ? number(r.devices.length) : '—',
-      s.person
-        ? (selected ? bytes(selected.total_bytes) + ' by ' : 'used by ') + s.person
+      named ? number(r.devices.length) : '—',
+      named
+        ? (selected ? bytes(selected.total_bytes) + ' by ' : 'used by ') + named
         : 'Select a person to list their devices'
     )
   );
@@ -3871,7 +3877,7 @@ function renderPeople(r) {
       element('td', percent(x.total_bytes, total), 'number'),
       element('td', seenText(x.last_event_ns))
     );
-    if (x.person === s.person) tr.classList.add('sel');
+    if (x.person === named) tr.classList.add('sel');
     labelRow(tr, ['Person', 'Devices', 'Download', 'Upload', 'Total', 'Share', 'Last seen']);
     $('people-body').append(tr);
   }
@@ -3885,9 +3891,9 @@ function renderPeople(r) {
       (r.truncated ? '; only the largest ' + number(r.people.length) + ' are listed' : '')
     : '';
   $('people-clear').hidden = !s.person;
-  $('people-title').textContent = s.person || 'People';
-  $('people-devices-block').hidden = !s.person;
-  $('people-devices-title').textContent = s.person ? 'Devices used by ' + s.person : 'Devices';
+  $('people-title').textContent = named || 'People';
+  $('people-devices-block').hidden = !named;
+  $('people-devices-title').textContent = named ? 'Devices used by ' + named : 'Devices';
   $('people-devices').replaceChildren();
   for (const d of r.devices) {
     const tr = element('tr'),

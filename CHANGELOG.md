@@ -74,18 +74,26 @@
 - **Line down**, disagreeing health checks and the provider report count a line
   as down only when a health check reports it down and none reports it up. A
   line that is not a member of a check, or a member turned off in SD-WAN, is no
-  longer an outage; in the provider report those intervals are unobserved.
+  longer an outage; in the provider report those intervals are unobserved, as
+  is the rest of an interval in which a member was turned off or on.
 - Telegram's "too many requests" and temporary mail-server replies (4xx) are
-  sent again with the retry delays instead of being marked failed. A mail
-  server that refuses only some recipients is recorded as such.
-- A scheduled report whose usage read was only busy is retried later in its
-  window instead of being sent with "Recorded usage is unavailable".
+  sent again with the retry delays instead of being marked failed, as is a
+  message every recipient refused when one refusal was temporary. A mail
+  server that refuses only some recipients is recorded as such, and a
+  scheduled report is not sent again to the recipients who received it.
+- A scheduled report whose usage or applications read was only busy is retried
+  later in its window instead of being sent with "Recorded usage is
+  unavailable" or without its applications.
 - **Applications** stops a long raw-record scan in time with "This range needs
   more raw records than can be read in time", as the device report does,
-  instead of holding every other report meanwhile.
+  instead of holding every other report meanwhile. **People** and **Websites**
+  stop the coverage scan of their first day in time and show the share as
+  unknown.
 - **Live usage** waits at most 20 seconds behind another read and then shows the
-  last result; a failed FortiGate read is not repeated for 5 seconds, and the
-  page no longer starts a new read every 10 seconds while one is still waiting.
+  last result if it is at most a minute old, counting the wait, and the
+  heavy-device alert never uses an older one; a failed FortiGate read is not
+  repeated for 5 seconds, and the page no longer starts a new read every 10
+  seconds while one is still waiting.
 - The Internet links history reads only the WAN lines, the VDOM and the
   configured health check from Prometheus, and the interface counters over the
   last minutes only. Over 7 days the whole reply could exhaust the accounting
@@ -102,7 +110,15 @@
 - A saved FortiGate API token or mail password is sent only to the server it
   was entered for, also by Test Connection, interface discovery, Check the
   draft and test messages. After a rollback a draft could name another server
-  than the restored secret's, and these sent the secret there.
+  than the restored secret's, and these sent the secret there. After rolling
+  back a first install, whose files are kept, its secrets still work for the
+  servers they were entered for, also when a later Apply is rolled back to
+  those files. A mail password entered for another mail server is not stored
+  when a draft without a mail login is applied, so a login added later does
+  not send it to the new server.
+- An Apply rewrites the accounting service's copy of the FortiGate API token
+  when it differs from the exporter's, so both read the FortiGate with the
+  same token; a matching copy is left alone and restarts nothing.
 - An Apply or rollback whose answer did not arrive shows **Deployment status
   unavailable** with **Refresh deployment status**. Before, Save, Test
   Connection, Discover and Apply stayed disabled until the page was reloaded.
@@ -183,14 +199,17 @@
   measured lines, now say so, for example "1 of 2 lines measured".
 - Signing out of the reports stops Live usage and clears Applications,
   Websites, People, Live usage and the line usage on Internet links, with the
-  chosen person, website or category. Live usage kept asking every 10 seconds
-  without a sign-in, those pages kept their names and usage, and a request
+  chosen person, website or category, and every search box. Live usage kept
+  asking every 10 seconds without a sign-in, those pages kept their names and usage, and a request
   still on its way could end the next sign-in.
 - Keyboard focus stays on the same row, tile or button when Live usage
   refreshes and when a person, website, category or line is chosen. Focus
   dropped to the top of the page every 10 seconds, so keyboard and
   screen-reader users lost their place. Closing device details returns to the
   row even when Live usage redrew it meanwhile.
+- While another person or website loads, a redraw of People or Websites, such
+  as typing in the search box, keeps naming the one whose devices are shown.
+  It put the new name over the previous one's devices.
 
 ### Internal
 

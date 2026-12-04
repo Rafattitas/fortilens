@@ -1763,6 +1763,82 @@ class ManagementTests(unittest.TestCase):
         self.ops.dispatch("test", {"revision": saved["revision"]})
         self.assertEqual(self.ops.device_get.call_args.args[1], "synthetic-other-token")
 
+    def test_a_rolled_back_first_install_keeps_its_secrets_for_its_own_servers(self):
+        import notifications
+
+        view = self.save()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["email"].update(
+            enabled=True,
+            host="smtp.example.com",
+            user="alerts",
+            sender="a@example.com",
+            to=["b@example.com"],
+        )
+        view = self.c.save(
+            {"revision": view["revision"], "settings": settings, "smtp_password": "mail-secret"}
+        )
+        job = self.apply(view)
+        self.assertEqual(job["status"], "complete", job)
+        self.assertEqual(self.rollback(job["plan_id"])["status"], "complete")
+        after = self.c.view()
+        self.assertIsNone(self.c.state()["applied"])
+        # The kept files hold the secrets entered for these servers: they are used.
+        self.ops.device_get = Mock(side_effect=fake_device)
+        self.ops.dispatch("test", {"revision": after["revision"]})
+        self.assertEqual(self.ops.device_get.call_args.args[1], TOKEN)
+        report = {"subject": "FortiLens · Weekly report", "text": "T", "html": "<p>T</p>"}
+        with (
+            patch.object(notifications, "send") as send,
+            patch.object(self.ops, "usage_get", return_value=report),
+        ):
+            self.ops.dispatch("notify_test", {"revision": after["revision"], "channel": "email"})
+        send.assert_called_once()
+        # A draft naming another server is still refused the kept token.
+        moved = deepcopy(after["settings"])
+        moved["fortigate_host"] = "203.0.113.9"
+        with self.assertRaises(Problem) as caught:
+            self.c.save({"revision": after["revision"], "settings": moved})
+        self.assertEqual(caught.exception.code, "token_reentry_required")
+        # Applied again, the draft is what is applied and the kept binding goes.
+        again = self.apply(after)
+        self.assertEqual(again["status"], "complete")
+        self.assertNotIn("retained", self.c.state())
+        self.assertEqual(self.c.state()["applied"]["fortigate_host"], "192.0.2.1")
+        # Rolled back once more, the files are again the kept ones: so is the binding.
+        self.assertEqual(self.rollback(again["plan_id"])["status"], "complete")
+        self.assertIsNone(self.c.state()["applied"])
+        self.assertEqual(self.c.state()["retained"]["fortigate_host"], "192.0.2.1")
+        self.ops.device_get.reset_mock()
+        self.ops.dispatch("test", {"revision": self.c.view()["revision"]})
+        self.assertEqual(self.ops.device_get.call_args.args[1], TOKEN)
+
+    def test_a_mail_password_typed_for_another_server_is_not_stored_for_this_one(self):
+        view = self.save()
+        settings = deepcopy(view["settings"])
+        settings["notifications"]["email"].update(
+            enabled=True,
+            host="smtp.example.com",
+            user="alerts",
+            sender="a@example.com",
+            to=["b@example.com"],
+        )
+        view = self.c.save(
+            {"revision": view["revision"], "settings": settings, "smtp_password": "mail-secret"}
+        )
+        # Another server without a login never receives the password, so this saves.
+        moved = deepcopy(view["settings"])
+        moved["notifications"]["email"].update(host="smtp.example.net", user="")
+        view = self.c.save({"revision": view["revision"], "settings": moved})
+        self.assertEqual(self.apply(view)["status"], "complete")
+        # Applied, it is not stored as if entered for the new server.
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+        # A login added later therefore has no password to send there.
+        login = deepcopy(self.c.view()["settings"])
+        login["notifications"]["email"]["user"] = "alerts"
+        self.c.save({"revision": self.c.view()["revision"], "settings": login})
+        self.assertEqual(self.c.notify_secrets()["smtp_password"], "")
+
     def test_injection_and_unsupported_config_fields_rejected(self):
         for value in (
             "host; touch /tmp/pwned",
@@ -1991,6 +2067,27 @@ class ManagementTests(unittest.TestCase):
         (c.root / "compose.yaml").write_text(yaml.safe_dump(compose))
         # Simulate first registration after a CLI/manual legacy deployment.
         return Configuration(c.root, self.base / "legacy-control", project=c.project)
+
+    def test_a_stale_worker_token_file_is_rewritten_and_a_matching_one_left_alone(self):
+        c = self.existing()
+        worker = c.root / "secrets/fortigate_api_token"
+        self.assertEqual(worker.read_text(), TOKEN + "\n")
+
+        def prepared():
+            view = c.view()
+            view["settings"]["site_name"] = "Display " + str(view["revision"])
+            c.save({"revision": view["revision"], "settings": view["settings"]})
+            return c.prepare(c.state()["revision"])
+
+        self.assertNotIn("secrets/fortigate_api_token", prepared()["changed_files"])
+        # Left with another token, the worker would read the FortiGate with it.
+        worker.write_text("synthetic-stale-token\n")
+        plan = prepared()
+        self.assertIn("secrets/fortigate_api_token", plan["changed_files"])
+        folder, _ = c.plan(plan["plan_id"])
+        self.assertEqual(
+            (folder / "candidate/secrets/fortigate_api_token").read_text(), TOKEN + "\n"
+        )
 
     def test_legacy_default_https_port_and_actual_interval_preserve_credentials(self):
         c = self.legacy_existing()

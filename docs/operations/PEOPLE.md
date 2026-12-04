@@ -61,7 +61,11 @@ totals are therefore the named part of the recorded device totals: they never ad
 bytes, and a device used by two people is split by record, not guessed.
 
 The page shows what share of recorded Internet usage names a person, so devices
-nobody signed in on are visible instead of being missed.
+nobody signed in on are visible instead of being missed. On the day the first
+name was recorded only usage from then on is compared, read from that day's raw
+records. When they cannot be read in time, the share is shown as unknown. Once
+they are no longer kept, that day is left out on both sides and the share covers
+the following days; a period with no later day shows it as unknown.
 
 ## Periods
 

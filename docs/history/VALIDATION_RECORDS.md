@@ -486,13 +486,13 @@ Release candidates built from `codex/incremental-derive` and installed with
 the accounting service with a 2-CPU and 512 MiB limit. Before the upgrade its
 writer was about 40 hours (2,420 minutes of logs) behind.
 
-- `00f6dfe`, the tail path alone: the first batch after the restart derived
+- `3e88f1e`, the tail path alone: the first batch after the restart derived
   2,035 sessions in full and built 871 footprints. The hourly cleanup failed
   with `SQLITE_FULL` (its statement journal outgrew the 16 MiB `/tmp`) and was
   tried again before every batch, so no further batch completed before the
-  next release candidate. The cleanup fix (`96bcd2f`) deletes website
+  next release candidate. The cleanup fix (`70f6a09`) deletes website
   links a page at a time and waits 10 minutes after a failure.
-- `96bcd2f`: the first batch was stored about 9 minutes after the restart.
+- `70f6a09`: the first batch was stored about 9 minutes after the restart.
   From the second batch on, 700 to 850 sessions a batch took the tail path,
   and every full derivation was a session without a footprint; no other
   fallback occurred. The lag fell from 2,440 to 1,553 minutes in 34 minutes:
@@ -502,7 +502,7 @@ writer was about 40 hours (2,420 minutes of logs) behind.
   30% of its time (py-spy, 2 minutes). Footprints held grew to 2,630 in
   14 MiB. Memory stayed at its limit, mostly page cache, with about 6,000 to
   8,000 limit hits a minute.
-- `4b69212`, the final code with this documentation's first part: the first
+- `17b9ae8`, the final code with this documentation's first part: the first
   batch after the restart derived 5,654 sessions in full and built 1,054
   footprints, at a point of the backlog with about 9,400 records a batch and
   while benchmarks shared the disk; it was stored about 21 minutes after the
@@ -513,13 +513,13 @@ writer was about 40 hours (2,420 minutes of logs) behind.
 
 The service prunes the ledger before its first batch and then hourly, on the
 same thread, so it stores no batch while a prune runs. Most of the 21 minutes
-before `4b69212`'s first batch was most likely its prune: until about 12:21 UTC
+before `17b9ae8`'s first batch was most likely its prune: until about 12:21 UTC
 the container showed the low CPU, shrinking process memory and frequent
 memory-limit hits of the hourly prunes at 13:05 and 14:05, which without a
 restart kept the writer from storing a batch for 22 and 21 minutes (including
 the first batch after each). They removed about 9 and 15.5 hours of old
 records, and the restart prune about 15.5 hours, like the 14:05 one. The same
-signs cover about 6 of `96bcd2f`'s 9 minutes. These earlier prunes were
+signs cover about 6 of `70f6a09`'s 9 minutes. These earlier prunes were
 inferred from the stored `last_batch` and the container's counters only; the
 first batch's own time was not measured.
 
@@ -538,7 +538,7 @@ already visible to other connections. The 16:05 prune removed one hour and ran
 for about 3 minutes; no batch was stored for about 3.5 minutes, the lag peaked
 at 3.6 minutes and was 17 seconds at the next sample.
 
-Checks on the final code (`f0ad253`) and on this documentation: Ruff,
+Checks on the final code (`a29bbdc`) and on this documentation: Ruff,
 formatting and the repository check passed, 855 unit tests passed (32 skipped
 that need Node.js or Git), line and branch coverage 86.24%.
 `tests/support/compare_engines.py` compared every table with `804cc1a` after
@@ -564,19 +564,19 @@ their 8,192-session or 32 MiB limit.
 
 ## Hourly prune in steps on the test installation, 2026-12-03
 
-`bf30a1c` on `codex/incremental-derive` runs the hourly prune in steps of at
+`1a27c77` on `codex/incremental-derive` runs the hourly prune in steps of at
 most 20,000 rows or 10 seconds, with a batch after each. It was installed as a
 release candidate at 20:30 UTC with `sudo ./install.sh --upgrade` on the same
 test installation, which by then had caught up with its logs.
 
-Checks on `bf30a1c`: Ruff, formatting and the repository check passed, 864
+Checks on `1a27c77`: Ruff, formatting and the repository check passed, 864
 unit tests passed (32 skipped that need Node.js or Git), line and branch
 coverage 86.42%. `tests/test_accounting_prune.py` keeps the earlier
 single-transaction prune as an oracle and compares every table after a pass in
 steps (12 random seeds, steps of a few rows, late deliveries, restarts and
 failures between steps, summary rows paged over more than 50 steps). With
 `tests/support/compare_engines.py --prune-between`, which runs one step after
-each batch and finishes the pass at the end, 8 scenarios against `ee2a263`
+each batch and finishes the pass at the end, 8 scenarios against `c819eb3`
 (with `PRUNE_STEP_ROWS=37`) and 6 against the tail path turned off, up to 476
 steps a run, were all identical. Query plans read from a sidecar with the test
 database opened read-only showed every prune query searching an index (old sessions through

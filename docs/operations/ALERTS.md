@@ -37,7 +37,7 @@ that fixed reason.
 
 | Alert | Sends when | Critical |
 |---|---|---|
-| Line down | No health check reports the line alive for 2 minutes. | Yes |
+| Line down | A health check reports the line down, and none reports it up, for 2 minutes. A member that is disabled or in no health check is not an outage. | Yes |
 | Internet slow on a line | For 10 minutes: delay at least 3 times the line's usual (its 7-day median on that check) and 150 ms or more, or packet loss of 20% or more. | |
 | Line carries little traffic | For 15 minutes in working hours: download at 25% of what the line usually carries at this hour or less, while its sessions stay at 70% of usual or more. The usual is the median at the same hour on past working days. | |
 | One device fills a line | One device uses half of a line's upload or download or more for 20 minutes. Needs line speeds; uses the FortiGate's live estimates, which can lag on a FortiGate that offloads sessions. | |
@@ -87,7 +87,7 @@ held the same way.
 |---|---|---|
 | Daily summary | Working days at 08:00 | The whole days since the last summary (after a weekend, the whole weekend; what happens after midnight goes in the next one): every alert per line and service, sent or held, the number of alerts sent, usage, top 5 devices and new devices. |
 | Weekly report | Sunday at 08:00 | The last 7 whole days: per line average loss, incidents of 20 minutes or longer, busy-time use against its speed and average sessions; usage, top 10 devices, segments, applications and new devices. |
-| Monthly report | The 1st at 08:00, off by default | The last month: per line average loss and incidents, usage, top 10 devices, segments, applications and new devices, plus a **provider report per line**: the share of observed time it worked, average loss and delay, and every outage (2 minutes or longer, counted from the share of each 5-minute interval the line was down, so a short outage inside one interval is included with its length) and degraded period (5% loss or more for 20 minutes or longer) with its start, length, worst loss and delay. Send it to the line's provider as evidence. |
+| Monthly report | The 1st at 08:00, off by default | The last month: per line average loss and incidents, usage, top 10 devices, segments, applications and new devices, plus a **provider report per line**: the share of observed time it worked (time in which no health check said up or down, such as while the member was disabled, is not observed), average loss and delay, and every outage (2 minutes or longer, counted from the share of each 5-minute interval a check said the line was down, so a short outage inside one interval is included with its length) and degraded period (5% loss or more for 20 minutes or longer) with its start, length, worst loss and delay. Send it to the line's provider as evidence. |
 
 Times and days follow the accounting timezone. A report is sent once, within an
 hour of its time. A failed delivery is tried again every 10 minutes within that

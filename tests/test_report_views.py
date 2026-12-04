@@ -196,16 +196,44 @@ process.stdin.on('end',async()=>{
    $('people-top').value='25';
    const people=['person-a','person-b'].map((person,i)=>({person,devices:1,device_names:['pc-'+i],
     download_bytes:100,upload_bytes:10,total_bytes:110,last_event_ns:0}));
-   const reply=devices=>({first_day:'2026-11-01',last_day:'2026-11-01',since_ns:1,start_utc:'2026-11-01T00:00:00Z',
+   const reply=(devices,person=null)=>({person,first_day:'2026-11-01',last_day:'2026-11-01',since_ns:1,start_utc:'2026-11-01T00:00:00Z',
     people,devices,summary:{total_bytes:220,people:2,devices:2,top_person:'person-a',coverage:1}});
    c.loadPeople();requests.at(-1).resolve(reply([]));await settle();
    const chosen=keyed('people-body','person:person-b');chosen.focus();chosen.click();
    assert.equal($('people-section').getAttribute('aria-busy'),'true');assert.equal(focused(),chosen);
    requests.at(-1).resolve(reply([{device_id:'dev-9',hostname:'pc-1',ip:'',mac:'',vlans:[],download_bytes:1,
-    upload_bytes:1,total_bytes:2,last_event_ns:0}]));await settle();
+    upload_bytes:1,total_bytes:2,last_event_ns:0}],'person-b'));await settle();
    assert.notEqual(focused(),chosen);assert.equal(focused().dataset.focusKey,'person:person-b');
    assert(focused().parentNode.parentNode.classList.contains('sel'));
    assert.equal($('people-section').getAttribute('aria-busy'),'false');
+   // While person-a's reply loads, a redraw (search, Show) names the reply's person.
+   keyed('people-body','person:person-a').click();c.renderPeople(c.state.peopleReport);
+   assert.equal($('people-title').textContent,'person-b');
+   assert.equal($('people-devices-title').textContent,'Devices used by person-b');
+   requests.at(-1).resolve(reply([],'person-a'));await settle();
+   assert.equal($('people-title').textContent,'person-a');
+  }else if(config.scenario==='websites'){
+   section('sites-section',['sites-note','sites-stats','sites-title','sites-clear','sites-body','sites-empty',
+    'sites-count','sites-devices-block','sites-devices-title','sites-devices','sites-search','sites-top','range-label']);
+   $('sites-top').value='25';
+   const sites=['site-a.example','site-b.example'].map(site=>({site,devices:1,download_bytes:100,upload_bytes:10,total_bytes:110}));
+   const reply=(devices,site=null)=>({site,enabled:true,retention_days:30,first_day:'2026-11-01',last_day:'2026-11-01',
+    since_ns:1,start_utc:'2026-11-01T00:00:00Z',sites,devices,truncated:false,
+    summary:{total_bytes:220,sites:2,top_site:'site-a.example',coverage:1}});
+   c.loadWebsites();requests.at(-1).resolve(reply([]));await settle();
+   const chosen=keyed('sites-body','site:site-b.example');chosen.focus();chosen.click();
+   requests.at(-1).resolve(reply([{device_id:'dev-9',hostname:'pc-1',ip:'',mac:'',vlans:[],download_bytes:1,
+    upload_bytes:1,total_bytes:2}],'site-b.example'));await settle();
+   assert.equal(focused().dataset.focusKey,'site:site-b.example');
+   assert(focused().parentNode.parentNode.classList.contains('sel'));
+   // While site-a's reply loads, a redraw (search, Show) names the reply's website.
+   keyed('sites-body','site:site-a.example').click();c.renderWebsites(c.state.sitesReport);
+   assert.equal($('sites-title').textContent,'site-b.example');
+   assert.equal($('sites-devices-title').textContent,'Devices that used site-b.example');
+   assert(keyed('sites-body','site:site-b.example').parentNode.parentNode.classList.contains('sel'));
+   assert.equal($('sites-clear').hidden,false);
+   requests.at(-1).resolve(reply([],'site-a.example'));await settle();
+   assert.equal($('sites-title').textContent,'site-a.example');
   }else if(config.scenario==='volume'){
    const day=(label,a,b)=>({label,lines:{'uplink-a':{download_bytes:a,upload_bytes:1,coverage_pct:100},
     'uplink-b':{download_bytes:b,upload_bytes:1,coverage_pct:100}}});
@@ -261,7 +289,8 @@ process.stdin.on('end',async()=>{
    'live-devices','live-lines','live-stats','wan-volume','wan-usage','details-content'])
    $(id).append(c.document.createElement('tr'),name);
   for(const id of ['people-title','people-devices-title','details-title'])$(id).textContent=name;
-  $('people-search').value=name;$('people-clear').hidden=false;
+  for(const id of ['search','apps-search','sites-search','people-search'])$(id).value=name;
+  $('people-clear').hidden=false;
   const stale=failure(c.api('/api/websites?period=today'));
   c.startLive();
   const live=fetches.find(f=>f.path==='/api/live');
@@ -272,7 +301,8 @@ process.stdin.on('end',async()=>{
   for(const key of ['peopleReport','sitesReport','appsReport','people','sites','apps','liveLine',
    'liveReport','volume','volumeLine','usageLine'])
    assert.equal(c.state[key],undefined,key);
-  assert.equal($('people-search').value,'');assert.equal($('people-clear').hidden,true);
+  for(const id of ['search','apps-search','sites-search','people-search'])assert.equal($(id).value,'',id);
+  assert.equal($('people-clear').hidden,true);
   assert.equal($('people-title').textContent,'People');
   // The viewer signs in again before the old requests answer.
   c.state.auth='synthetic-basic-2';$('login').hidden=true;
@@ -533,6 +563,24 @@ PEOPLE_FUNCTIONS = (
     "labelRow",
     "detectionText",
 )
+WEBSITES_FUNCTIONS = (
+    "latest",
+    "loadWebsites",
+    "renderWebsites",
+    "siteSelection",
+    "selectSite",
+    "clearWebsites",
+    "markLoading",
+    "viewUnavailable",
+    "vlanOptions",
+    "configuredVlans",
+    "vlanName",
+    "percent",
+    "stat",
+    "labelRow",
+    "profileText",
+    "detectionText",
+)
 VOLUME_FUNCTIONS = (
     "renderVolume",
     "volumeChart",
@@ -564,6 +612,9 @@ class FocusTests(unittest.TestCase):
 
     def test_choosing_a_person_keeps_focus_on_that_person(self):
         self.run_focus("people", PEOPLE_FUNCTIONS, view="people")
+
+    def test_choosing_a_website_names_the_reply_while_another_loads(self):
+        self.run_focus("websites", WEBSITES_FUNCTIONS, view="websites")
 
     def test_choosing_a_line_in_usage_per_line_keeps_focus(self):
         self.run_focus("volume", VOLUME_FUNCTIONS, view="wan")

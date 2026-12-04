@@ -1372,13 +1372,15 @@ class StoreReports:
             )
         return first.date().isoformat(), final.isoformat()
 
-    def _labelled_coverage(self, table, since_ns, first, last, device, vlan):
+    def _labelled_coverage(self, table, since_ns, first, last, device, vlan, deadline=None):
         """``(labelled bytes, Internet bytes)`` on the days a labelled roll-up covers.
 
         `table` (site_daily, person_daily) started at `since_ns`. Its first day's
         daily row also holds usage from before that moment, so on that day only
         facts from then on are compared while the ledger still has them; once it
-        does not, the day is left out on both sides.
+        does not, the day is left out on both sides. Reading those facts is the
+        one unbounded step: past `deadline` (a `time.monotonic()` value) both
+        values are unknown, so the caller's lock is never held longer.
         """
         zone = self.zone()
         since = datetime.fromtimestamp(since_ns // NS, zone).date()
@@ -1404,19 +1406,24 @@ class StoreReports:
             day_end = timestamp_ns(
                 datetime.combine(next_day, datetime.min.time(), zone).isoformat()
             )
-            internet = counted("daily", next_day.isoformat()) + sum(
-                fact["upload_bytes"] + fact["download_bytes"]
-                for fact, _ in self.ledger.range_facts_labels(since_ns, day_end)
-                if (not device or fact["device_id"] == device)
-                and (not vlan or fact["vlan"]["key"] == vlan)
-            )
+            internet = counted("daily", next_day.isoformat())
+            for count, (fact, _) in enumerate(self.ledger.range_facts_labels(since_ns, day_end)):
+                if deadline is not None and count % 1000 == 0 and time.monotonic() > deadline:
+                    # Unknown, not a share of the records read so far.
+                    return None, None
+                if (not device or fact["device_id"] == device) and (
+                    not vlan or fact["vlan"]["key"] == vlan
+                ):
+                    internet += fact["upload_bytes"] + fact["download_bytes"]
             return counted(table, since.isoformat()), internet
         if next_day.isoformat() > last:
             # Nothing comparable is left in the period: unknown, not zero.
             return None, None
         return counted(table, next_day.isoformat()), counted("daily", next_day.isoformat())
 
-    def websites(self, start, end, *, now, site=None, device=None, vlan=None, limit=500):
+    def websites(
+        self, start, end, *, now, site=None, device=None, vlan=None, limit=500, deadline=None
+    ):
         """Recorded Internet bytes by website for whole days, from `site_daily`.
 
         Only sessions whose site FortiGate logged (Application Control or Web
@@ -1519,7 +1526,7 @@ class StoreReports:
         internet = None
         if since and since <= last:
             site_bytes, internet = self._labelled_coverage(
-                "site_daily", since_ns, first, last, device, vlan
+                "site_daily", since_ns, first, last, device, vlan, deadline
             )
             result["summary"]["coverage"] = min(1.0, site_bytes / internet) if internet else None
         result.update(sites=rows[:limit], devices=selected, truncated=len(rows) > limit)
@@ -1531,7 +1538,9 @@ class StoreReports:
         )
         return result
 
-    def people(self, start, end, *, now, person=None, device=None, vlan=None, limit=500):
+    def people(
+        self, start, end, *, now, person=None, device=None, vlan=None, limit=500, deadline=None
+    ):
         """Recorded Internet bytes by the person FortiGate named, for whole days.
 
         Only records that name a person count (see `person_name`); `coverage` is
@@ -1655,7 +1664,7 @@ class StoreReports:
             since = datetime.fromtimestamp(since_ns // NS, self.zone()).date().isoformat()
             if since <= last:
                 named_bytes, internet = self._labelled_coverage(
-                    "person_daily", since_ns, first, last, device, vlan
+                    "person_daily", since_ns, first, last, device, vlan, deadline
                 )
                 result["summary"]["coverage"] = (
                     min(1.0, named_bytes / internet) if internet else None

@@ -560,9 +560,12 @@ class DeliveryTests(unittest.TestCase):
             SMTP_SSL = Client
 
         greylisted = {"b@example.com": (450, b"later"), "c@example.com": (451, b"later")}
-        unknown = {"b@example.com": (450, b"later"), "c@example.com": (550, b"no")}
+        # Nobody received it, and one valid address was only greylisted: retry.
+        mixed = {"b@example.com": (450, b"later"), "c@example.com": (550, b"no")}
+        unknown = {"b@example.com": (550, b"no"), "c@example.com": (553, b"no")}
         for outcome, code in (
             (smtplib.SMTPRecipientsRefused(greylisted), "email_deferred"),
+            (smtplib.SMTPRecipientsRefused(mixed), "email_deferred"),
             (smtplib.SMTPRecipientsRefused(unknown), "email_rejected"),
             (smtplib.SMTPSenderRefused(421, b"busy", "a@example.com"), "email_deferred"),
             (smtplib.SMTPDataError(554, b"spam"), "email_rejected"),
@@ -942,6 +945,24 @@ class ReportTests(unittest.TestCase):
         self.assertAlmostEqual(line["observed_pct"], 90.0)
         self.assertAlmostEqual(line["up_pct"], 100.0)
 
+    def test_provider_report_does_not_count_turning_a_member_off_part_way_as_down(self):
+        step, start = 300, 1_000_000_200
+        # Turned off half way through interval 20, back on half way through 30.
+        shares = {20: "0.5", 30: "0.5"}
+        up = [[start + i * step, shares.get(i, "0" if 20 < i < 30 else "1")] for i in range(100)]
+        down = [[start + i * step, "0"] for i in range(100)]
+        # Down for half of interval 60 and up for the rest: a 150-second outage.
+        up[60][1], down[60][1] = "0.5", "0.5"
+
+        def query_range(expr, a, b, s):
+            if "status" in expr:
+                return up if 'state="up"' in expr else down
+            return []
+
+        line = n.isp_lines(query_range, ["wan2"], start, start + 100 * step, "google")[0]
+        self.assertEqual([o["down_seconds"] for o in line["outages"]], [150])
+        self.assertAlmostEqual(line["up_pct"], 100 * (90 - 0.5) / 90)
+
     def test_usage_counted_short_of_the_period_end_says_it_is_incomplete(self):
         start = datetime(2026, 11, 14, tzinfo=CAIRO)
         end = datetime(2026, 11, 15, tzinfo=CAIRO)
@@ -1176,6 +1197,35 @@ class ServiceReportTests(unittest.TestCase):
         with patch.object(engine, "report", side_effect=u.ServiceError("report_scan_too_long")):
             text = engine.build_report("daily", now=now)["text"]
         self.assertIn("Recorded usage is unavailable for this period.", text)
+
+    def test_a_report_some_recipients_received_is_not_sent_again(self):
+        from unittest.mock import patch
+
+        u, engine = self.engine()
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        partial = {"channel": "email", "status": "failed", "error": "email_partial"}
+        with patch.object(u.notifications, "deliver_report", return_value=partial) as deliver:
+            engine.send_report("weekly", settings(), {}, now)
+        deliver.assert_called_once()
+        self.assertNotIn("weekly", engine._report_retry)
+        markers = u.notifications.report_markers(now, engine.store.zone())
+        self.assertEqual(engine.alerts.state["reports"]["weekly"], markers["weekly"])
+        # The refusal stays visible in the history.
+        self.assertEqual(engine.alerts.view()["history"][0]["kind"], "report")
+
+    def test_a_report_is_retried_when_applications_are_only_busy(self):
+        from unittest.mock import patch
+
+        u, engine = self.engine()
+        now = datetime(2026, 12, 1, 9, tzinfo=CAIRO).timestamp()
+        with patch.object(engine, "applications", side_effect=u.ServiceError("reports_busy")):
+            with self.assertRaises(u.ServiceError):
+                engine.build_report("weekly", now=now)
+        # Any other failure still leaves the report without its applications.
+        with patch.object(
+            engine, "applications", side_effect=u.ServiceError("report_scan_too_long")
+        ):
+            self.assertIsNotNone(engine.build_report("weekly", now=now)["text"])
 
 
 if __name__ == "__main__":

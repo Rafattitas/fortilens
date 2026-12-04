@@ -321,7 +321,9 @@ class Configuration(CandidateMixin, PlansMixin):
                 present = False
             if not present:
                 return True
-            applied = state.get("applied")
+            # After a first install is rolled back nothing is applied, but its
+            # kept files still hold the secrets entered for its servers.
+            applied = state.get("applied") or state.get("retained")
             bound = destination(applied, key) if applied else None
         return list(bound or []) == wanted
 
