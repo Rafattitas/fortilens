@@ -32,6 +32,10 @@ from management.runtime import Operations
 TOKEN = "synthetic-integration-token"
 BOOT = "synthetic-one-time-bootstrap-0123456789-abcdef"
 PASSWORD = "Synthetic-test-password-12345"
+REGISTRY = "/etc/fortilens/registry.json"
+# Written only by the CI workflow, in its own step before --installed runs.
+# /run is writable only by root and emptied at boot.
+DISPOSABLE = Path("/run/fortilens-disposable-ci-vm")
 
 
 def port():
@@ -86,6 +90,40 @@ def certificate(folder, host):
     return cert, key
 
 
+def project_volumes(project):
+    """The Docker volumes of a Compose project, by label or by name."""
+    listing = run(
+        "docker", "volume", "ls", "--format", '{{.Name}}\t{{.Label "com.docker.compose.project"}}'
+    )
+    volumes = []
+    for line in listing.splitlines():
+        name, _, label = line.partition("\t")
+        if label == project or name.startswith(project + "_"):
+            volumes.append(name)
+    return sorted(volumes)
+
+
+def installed_refusal():
+    """Why --installed must not run here, or None when it may.
+
+    Its teardown deletes the registered project's volumes. It runs only as root
+    on a GitHub Actions VM whose workflow wrote the marker in a separate step,
+    and only while that project has no volume, so an installation in use is
+    never torn down.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.geteuid() != 0:
+        return "--installed is restricted to a root process on an ephemeral GitHub Actions VM"
+    if DISPOSABLE.is_symlink() or not DISPOSABLE.is_file():
+        return "--installed runs only on a CI VM whose workflow wrote " + str(DISPOSABLE)
+    project = (load(REGISTRY) or {}).get("project")
+    if not isinstance(project, str) or not project:
+        return "--installed needs the registered project in " + REGISTRY
+    volumes = project_volumes(project)
+    if volumes:
+        return "--installed refuses a project that already has volumes: " + ", ".join(volumes)
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -96,10 +134,9 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux":
         raise SystemExit("Linux Docker Compose v2 and OpenSSL are required")
-    if args.installed and (os.environ.get("GITHUB_ACTIONS") != "true" or os.geteuid() != 0):
-        raise SystemExit(
-            "--installed is restricted to a root process on an ephemeral GitHub Actions VM"
-        )
+    refusal = installed_refusal() if args.installed else None
+    if refusal:
+        raise SystemExit(refusal)
     if not args.installed and os.geteuid() == 0:
         raise SystemExit("Run the container isolation lab as a nonroot Docker-enabled test user")
     base = Path(tempfile.mkdtemp(prefix="fortilens-management-lab-")).resolve()
@@ -179,7 +216,7 @@ def main():
         fixture.socket = ctx.wrap_socket(fixture.socket, server_side=True)
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         if args.installed:
-            registry = load("/etc/fortilens/registry.json")
+            registry = load(REGISTRY)
             root, control = Path(registry["installation"]), Path(registry["control"])
             c = Configuration(
                 root, control, project=registry["project"], compose_file=registry["compose_file"]

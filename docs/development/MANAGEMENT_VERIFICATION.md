@@ -72,9 +72,18 @@ membership, then drives the real installed portal/helper through the same
 acceptance scenario. This actual installer/host-service scenario passed along with
 all seven CI jobs at commit `ad70689611d17fad39c2d8a85da8fbac13b057bc`
 ([run 41328625535](https://github.com/Rafattitas/fortilens/actions/runs/41328625535)).
-The root `--installed` test mode refuses ordinary hosts and
-is only for that ephemeral Actions VM. Check the feature branch's CI result before
-treating a new revision as a verified Ubuntu installer release.
+The job now also runs `install.sh --upgrade` from a source with a one-line
+management change and then `install.sh --rollback-upgrade`, checking both
+services, `/health` and the installed file after each. No monitoring service runs
+by then, so no image is rebuilt. That run predates this step.
+
+The root `--installed` test mode deletes the registered project's volumes when it
+ends. It therefore runs only as root with `GITHUB_ACTIONS=true` and the marker
+file `/run/fortilens-disposable-ci-vm`, which the workflow writes in a separate
+step, and it refuses a project that already has Docker volumes. These checks stop
+a copied command; they do not make a host disposable. Never create the marker on
+a real server. Check the feature branch's CI result before treating a new
+revision as a verified Ubuntu installer release.
 
 ## Browser review
 

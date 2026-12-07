@@ -73,12 +73,14 @@ REPORT_ROUTES = {
     "/api/device",
     "/api/applications",
     "/api/websites",
+    "/api/people",
     "/api/live",
     "/api/diagnostics",
     "/api/inventory",
     "/api/wan",
     "/api/wan/insights",
     "/api/wan/incident",
+    "/api/wan/volume",
 }
 QUERY_ROUTES = {
     "/grafana/api/ds/query",

@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import io
 import json
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -301,6 +302,28 @@ class CliErrorTests(unittest.TestCase):
         ):
             installer.wait_web("127.0.0.1", 3030, "http://127.0.0.1:3030", False)
         self.assertEqual(connection.close.call_count, 2)
+
+    def test_installer_readiness_accepts_a_certificate_chain_without_its_root(self):
+        # A fullchain (certificate and intermediates) verifies only with
+        # partial chains allowed before Python 3.13; the host name is checked.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with (
+            patch.object(installer.ssl, "create_default_context", return_value=context) as create,
+            patch.object(ssl.SSLContext, "load_default_certs") as defaults,
+        ):
+            self.assertIs(installer.probe_context("/etc/fortilens/tls.crt"), context)
+        create.assert_called_once_with(cafile="/etc/fortilens/tls.crt")
+        defaults.assert_called_once_with()
+        self.assertTrue(context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        with (
+            patch.object(installer, "probe_context", side_effect=ssl.SSLError) as probe,
+            patch.object(installer.time, "sleep"),
+            self.assertRaisesRegex(SystemExit, "did not confirm readiness"),
+        ):
+            installer.wait_web("0.0.0.0", 8443, "https://monitor.example.test:8443", True)
+        probe.assert_called_with("/etc/fortilens/tls.crt")
 
     def test_release_expected_failures_and_installer_source_rejection_are_private(self):
         failures = (

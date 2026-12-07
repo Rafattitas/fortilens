@@ -1,5 +1,6 @@
 """Exercise actual inline/browser transport functions with synthetic Node mocks."""
 
+import ast
 import json
 import re
 import shutil
@@ -134,23 +135,23 @@ process.stdin.on('end',()=>{
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "PASS")
 
-    def source(self, kind, extra=None):
+    def source(self, kind, extra=()):
         path = "management/static/app.js" if kind == "management" else "portable/reporting.html"
         text = (ROOT / path).read_text(encoding="utf-8")
         start = text.index("// Transport boundary:")
         end = text.index("// End transport boundary.", start)
         source = text[start:end]
-        if extra:
-            source += "\n" + function_source(text, extra)
+        for name in extra:
+            source += "\n" + function_source(text, name)
         return source
 
     def run_case(self, kind, scenario, **options):
         extra = (
-            "action"
+            ("action",)
             if scenario == "button"
-            else "loadReport"
+            else ("latest", "loadReport")
             if scenario == "report_cleanup"
-            else None
+            else ()
         )
         payload = {
             "kind": kind,
@@ -245,7 +246,7 @@ process.stdin.on('end',async()=>{
  const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{disabled:false,textContent:'',hidden:false,value:'',replaceChildren(){},setAttribute(){}});return nodes.get(id)};
  const requests=[],drawn=[];let shown='';
  const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject}};
- const context={URLSearchParams,$:node,period:'today',
+ const context={URLSearchParams,$:node,period:'today',liveReads:0,
   state:{auth:'synthetic-basic',busy:false,pending:false,report:null,view:'live',livePaused:false,liveReport:null},
   params(){return new URLSearchParams({period:context.period})},
   message(text){shown=text||''},errorText(){return 'Synthetic failure'},
@@ -287,6 +288,10 @@ process.stdin.on('end',async()=>{
    const failing=context.loadLive();context.toggleLivePause();
    requests[2].reject(Error('synthetic failure after pause'));await failing;await settle();
    assert(!node('live-status').textContent.includes('Synthetic failure'));
+   // Every read is counted out again, so the 10-second tick resumes after a slow one.
+   assert.equal(context.liveReads,0);
+   const slow=context.loadLive();assert.equal(context.liveReads,1);
+   requests[3].resolve({id:'slow'});await slow;assert.equal(context.liveReads,0);
   }else throw Error('unknown scenario');
   assert.equal(context.state.busy===true,false);
   process.stdout.write('PASS');
@@ -327,6 +332,156 @@ class ReportRequestOrderTests(unittest.TestCase):
 
     def test_live_reply_after_pause_is_not_drawn_and_resume_reads_again(self):
         self.run_scenario("live_pause")
+
+
+# Settings after an Apply or rollback whose outcome is unknown, and a Save draft
+# whose field to correct is in another section. Elements and requests are stubs.
+RECOVERY_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',s=>input+=s);
+process.stdin.on('end',async()=>{
+ const config=JSON.parse(input);
+ const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,{id,hidden:true,textContent:'',replaceChildren(){this.textContent=''}});return nodes.get(id)};
+ const restored=[],selected=[],reported=[];let failure=null,system=true,latest=null,rendered=0;
+ const field=(id,section,message,label)=>({id,willValidate:true,validationMessage:message,labels:[{textContent:' '+label+' '}],
+  checkValidity(){return !this.validationMessage},reportValidity(){reported.push(id);return !this.validationMessage},
+  closest(selector){return selector==='[data-form-section]'?{dataset:{formSection:section}}:null}});
+ const fields=[field('site-name','general','','Company / Site Name'),{id:'save',willValidate:false},
+  field('fortigate-host','connection','Fill in this field.','FortiGate IP Address / Hostname'),
+  field('syslog-port','monitoring','Use a port up to 65535.','Syslog Port')];
+ const inputs=[['api_port','connection'],['retention.loki_days','storage'],['monitoring.wan','monitoring']]
+  .map(([setting,section])=>({dataset:{setting},closest:()=>({dataset:{formSection:section}})}));
+ const context={
+  $:id=>id==='configuration-form'?{elements:fields}:node(id),
+  document:{querySelectorAll:()=>inputs},
+  SECTION_NAMES:{general:'General',connection:'FortiGate Connection',monitoring:'Monitoring & Syslog',
+   storage:'Storage & Retention',alerts:'Alerts & Reports'},
+  state:{job:null,jobPending:false,jobUnknown:false,system:null,section:'general'},
+  api:async()=>{throw failure},
+  loadSystem:async()=>{if(system)context.state.system={latest_job:latest};return system},
+  restoreLatestJob(job){restored.push(job.job_id);context.state.job=job},
+  watchJob:async()=>{},updateDeploymentControls(){},
+  renderDraftInputs(){rendered++},
+  selectSection(section){selected.push(section);context.state.section=section}
+ };
+ vm.createContext(context);vm.runInContext(config.source,context);
+ const caught=async run=>{try{await run();return null}catch(error){return error}};
+ const begin=()=>caught(()=>context.beginDeployment('/api/configuration/apply',{revision:1}));
+ try{
+  if(config.scenario==='unknown_outcome'){
+   failure=context.safeError('The service response timed out.','timeout');
+   const error=await begin();
+   assert.equal(error.code,'timeout');assert.equal(context.state.jobUnknown,true);
+   assert.equal(node('deployment').hidden,false);assert.equal(node('deployment-status').textContent,'Unknown');
+   assert.match(node('deployment-message').textContent,/Refresh deployment status/);
+   // Locked until the status is refreshed: a second Apply is not sent.
+   failure=null;
+   assert.match(context.errorText(await begin()),/Refresh deployment status/);
+  }else if(config.scenario==='busy'){
+   failure=context.safeError('A deployment is already running.','deployment_busy');
+   latest={job_id:'b'.repeat(32),status:'running',events:[]};
+   let error=await begin();
+   assert.equal(error.code,'deployment_busy');assert.match(context.errorText(error),/was not started/);
+   assert.deepEqual(restored,[latest.job_id]);assert.equal(context.state.jobUnknown,false);
+   // When the running operation cannot be read, its outcome is unknown instead.
+   context.state.job=null;system=false;
+   error=await begin();
+   assert.equal(error.code,'deployment_busy');assert.equal(restored.length,1);
+   assert.equal(context.state.jobUnknown,true);assert.equal(node('deployment').hidden,false);
+  }else if(config.scenario==='hidden_field'){
+   const error=await caught(()=>context.checkDraftFields());
+   assert.equal(error.code,'invalid_fields');assert.equal(rendered,1);
+   assert.deepEqual(selected,['connection']);assert.deepEqual(reported,['fortigate-host']);
+   assert.equal(context.errorText(error),
+    'Review FortiGate IP Address / Hostname in FortiGate Connection. Fill in this field.');
+   fields[2].validationMessage='';fields[3].validationMessage='';
+   assert.equal(await caught(()=>context.checkDraftFields()),null);
+   assert.deepEqual(selected,['connection']);assert.deepEqual(reported,['fortigate-host']);
+  }else if(config.scenario==='rejected_fields'){
+   const message='Review the submitted fields and supported values.';
+   const rejected=context.responseError({error:'invalid_fields',message,fields:['settings.api_port',
+    'settings.retention.loki_days','settings.notifications','api_token','settings',7]},'fallback');
+   assert.deepEqual([...rejected.fields],['settings.api_port','settings.retention.loki_days',
+    'settings.notifications','api_token','settings']);
+   assert.equal(context.errorText(context.sectionsError(rejected)),
+    message+' Check FortiGate Connection, Storage & Retention, Alerts & Reports.');
+   const unnamed=context.responseError({error:'invalid_fields',message,fields:['settings']},'fallback');
+   assert.equal(context.sectionsError(unnamed),unnamed);
+   const other=context.responseError({error:'helper_unavailable',message:'Unavailable.'},'fallback');
+   assert.deepEqual([...other.fields],[]);assert.equal(context.sectionsError(other),other);
+  }else throw Error('unknown scenario');
+  process.stdout.write('PASS');
+ }catch(error){process.stderr.write(error.stack);process.exitCode=1}
+});
+"""
+
+
+@unittest.skipUnless(NODE, "Settings recovery tests require development-only Node.js.")
+class SettingsRecoveryTests(unittest.TestCase):
+    """Settings stay usable after an unknown outcome and point at what to correct."""
+
+    FUNCTIONS = (
+        "safeError",
+        "errorText",
+        "responseError",
+        "jobActive",
+        "showDeploymentUnknown",
+        "beginDeployment",
+        "checkDraftFields",
+        "fieldSection",
+        "sectionsError",
+    )
+
+    def run_scenario(self, scenario):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        source = "\n".join(function_source(text, name) for name in self.FUNCTIONS)
+        result = subprocess.run(
+            [NODE, "-e", RECOVERY_HARNESS],
+            input=json.dumps({"scenario": scenario, "source": source}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "PASS")
+
+    def test_an_unknown_outcome_offers_the_status_refresh(self):
+        self.run_scenario("unknown_outcome")
+
+    def test_a_busy_deployment_is_followed_not_only_reported(self):
+        self.run_scenario("busy")
+
+    def test_save_opens_the_section_of_a_field_to_correct(self):
+        self.run_scenario("hidden_field")
+
+    def test_a_rejected_save_names_the_sections_of_its_fields(self):
+        self.run_scenario("rejected_fields")
+
+
+class SettingsFormTests(unittest.TestCase):
+    def test_save_draft_checks_every_section_itself(self):
+        page = (ROOT / "management/static/index.html").read_text(encoding="utf-8")
+        self.assertIn('<form id="configuration-form" autocomplete="off" novalidate>', page)
+        script = compact((ROOT / "management/static/app.js").read_text(encoding="utf-8"))
+        self.assertIn("action($('save'),async()=>{checkDraftFields();awaitsaveDraft();});", script)
+
+    def test_a_failed_status_read_offers_a_refresh_that_unlocks_settings(self):
+        script = compact((ROOT / "management/static/app.js").read_text(encoding="utf-8"))
+        # A failed status read shows the panel with Refresh deployment status.
+        self.assertIn(
+            "}catch(error){showDeploymentUnknown(error);notice(errorText(error),true);}", script
+        )
+        # Refreshing unlocks Settings also when no operation was recorded.
+        self.assertIn("state.jobUnknown=false;if(latest)restoreLatestJob(latest);else{", script)
+
+    def test_the_recovery_functions_can_be_extracted(self):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        for name in SettingsRecoveryTests.FUNCTIONS:
+            with self.subTest(function=name):
+                source = function_source(text, name)
+                self.assertTrue(source.rstrip().endswith("}"))
+                self.assertEqual(source.count("function " + name + "("), 1)
 
 
 class LogEvidenceTests(unittest.TestCase):
@@ -375,6 +530,125 @@ let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',()=>{
             script.index("if(accounting&&report&&behind)"),
             script.index("if(accounting&&report&&(!lastLog||age>900))"),
         )
+
+
+RELOAD_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',()=>{
+ const store=new Map();
+ const c={sessionStorage:{getItem:k=>store.has(k)?store.get(k):null,
+  setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}};
+ vm.createContext(c);vm.runInContext(JSON.parse(input).source,c);
+ const a='https://console.invalid/?view=monitoring#monitoring',b='https://console.invalid/?view=wan#wan';
+ // The first load reloads; the load it leads to does not, whatever it finds.
+ assert.equal(c.reloadForInitialView(a),true);
+ assert.equal(c.reloadForInitialView(a),false);
+ assert.equal(store.size,0);
+ assert.equal(c.reloadForInitialView(a),true);
+ // Another destination, or a navigation that needed no reload, starts over.
+ assert.equal(c.reloadForInitialView(b),true);
+ c.forgetInitialReload();
+ assert.equal(c.reloadForInitialView(b),true);
+ // Without storage a loop cannot be told apart, so nothing reloads.
+ const blocked=()=>{throw Error('blocked')};
+ c.sessionStorage={getItem:blocked,setItem:blocked,removeItem:blocked};
+ assert.equal(c.reloadForInitialView(a),false);
+ c.forgetInitialReload();
+ process.stdout.write('PASS');
+});
+"""
+
+DEMO_HARNESS = r"""
+const assert=require('node:assert/strict'),vm=require('node:vm');
+let input='';process.stdin.on('data',s=>input+=s);process.stdin.on('end',async()=>{
+ const config=JSON.parse(input),frame={dataset:{}};let answered=null;
+ const c={URL,Response,location:{origin:'https://demo.invalid',href:'https://demo.invalid/fortilens/'},fetch(){},
+  FortiLensFixtures:{create:()=>({respond(url,options){answered=options;return null}})},
+  document:{readyState:'loading',addEventListener(){},getElementById:id=>id==='console-frame'?frame:null}};
+ c.window=c;c.top=c;
+ vm.createContext(c);vm.runInContext(config.source,c);
+ const load=href=>{frame.dataset={};delete frame.src;c.location.href=href;c.FortiLensDemoInitialView()};
+ const pages={};
+ for(const view of config.views){
+  load('https://demo.invalid/fortilens/?view='+view+'#'+view);
+  assert.equal(frame.dataset.initialView,view,'No initial page for '+view);
+  pages[view]=frame.src;
+ }
+ // A hash alone, or a view that is not embedded, leaves the frame to the console.
+ for(const href of ['https://demo.invalid/fortilens/#monitoring','https://demo.invalid/fortilens/?view=settings#settings']){
+  load(href);assert.equal(frame.src,undefined);assert.equal(frame.dataset.initialView,undefined);
+ }
+ await c.fetch('https://demo.invalid/fortilens/api/system');
+ process.stdout.write(JSON.stringify({pages,dashboard:answered.dashboard}));
+});
+"""
+
+
+def embedded_views():
+    """The views the management service names an initial page for."""
+    tree = ast.parse((ROOT / "management/app.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        targets = [getattr(target, "id", "") for target in getattr(node, "targets", [])]
+        if targets == ["EMBEDDED_VIEWS"]:
+            return sorted(ast.literal_eval(node.value))
+    raise LookupError("EMBEDDED_VIEWS not found")
+
+
+class InitialViewTests(unittest.TestCase):
+    """A direct load of an embedded view gets its frame without reloading forever."""
+
+    def run_node(self, harness, source, **config):
+        result = subprocess.run(
+            [NODE, "-e", harness],
+            input=json.dumps({"source": source, **config}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    @unittest.skipUnless(NODE, "Browser navigation tests require development-only Node.js.")
+    def test_the_console_reloads_at_most_once_for_its_initial_frame(self):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        names = ("reloadForInitialView", "forgetInitialReload")
+        parts = [re.search(r"(?m)^const INITIAL_RELOAD = .*;$", text).group(0)]
+        parts += [function_source(text, name) for name in names]
+        self.assertEqual(self.run_node(RELOAD_HARNESS, "\n".join(parts)), "PASS")
+
+    def test_navigation_asks_before_reloading_and_forgets_after(self):
+        text = (ROOT / "management/static/app.js").read_text(encoding="utf-8")
+        navigate = compact(function_source(text, "navigate"))
+        self.assertIn(
+            "$('console-frame').dataset.initialView!==page&&reloadForInitialView(route.href))",
+            navigate,
+        )
+        self.assertIn(
+            "if(state.initialNavigation)forgetInitialReload();state.initialNavigation=false;",
+            navigate,
+        )
+        # A reload that ends at sign-in may reload once more after it.
+        self.assertIn("forgetInitialReload();", compact(function_source(text, "signedOut")))
+
+    @unittest.skipUnless(NODE, "Demo navigation tests require development-only Node.js.")
+    def test_the_demo_names_an_initial_page_for_every_embedded_view(self):
+        views = embedded_views()
+        self.assertIn("monitoring", views)
+        source = (ROOT / "demo/demo.js").read_text(encoding="utf-8")
+        result = json.loads(self.run_node(DEMO_HARNESS, source, views=views))
+        pages = result["pages"]
+        # The Firewall dashboard starts on the page the demo answers as its link.
+        self.assertEqual(pages["monitoring"], result["dashboard"])
+        self.assertEqual(pages["monitoring"], "grafana.html")
+        build = (ROOT / "tools/build_demo.cjs").read_text(encoding="utf-8")
+        self.assertIn("write('grafana.html'", build)
+        sections = ast.literal_eval(re.search(r"const sections = (\[.*?\]);", build).group(1))
+        built = {"console/" + ("index" if s == "wan" else s) + ".html" for s in sections}
+        for view, page in pages.items():
+            if view != "monitoring":
+                with self.subTest(view=view):
+                    self.assertIn(page.split("#")[0], built)
 
 
 class JavaScriptSourceTests(unittest.TestCase):

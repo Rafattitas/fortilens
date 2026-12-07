@@ -21,3 +21,23 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
+  # The three Dockerfiles share one Python base image; keep its digest the same
+  # in all of them. A new Python minor version is a separate, reviewed change.
+  # The images in portable/templates/compose.json are not covered; see
+  # docs/development/REPOSITORY_GOVERNANCE.md.
+  - package-ecosystem: docker
+    directories:
+      - /management
+      - /portable/templates
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+    groups:
+      python-base-image:
+        patterns:
+          - python

@@ -281,7 +281,7 @@ class DashboardStyleTests(unittest.TestCase):
             service = compose["services"]["fortilens-usage"]
             self.assertEqual(service["ports"], ["127.0.0.1:3002:8080"])
             self.assertTrue(service["read_only"])
-            self.assertEqual(service["mem_limit"], "192m")
+            self.assertEqual(service["mem_limit"], "512m")
             self.assertIn("usage-data", compose["volumes"])
             self.assertNotIn("FAKE_FIXTURE_TOKEN", (path / "site.json").read_text())
             self.assertTrue((path / "usage/reporting.html").is_file())

@@ -125,8 +125,9 @@ cd fortilens
 sudo ./install.sh --install-dependencies
 ```
 
-`--install-dependencies` installs Docker, Docker Compose v2 and the Python venv
-package from Ubuntu's repositories. Leave it out if they are already installed.
+`--install-dependencies` installs the Python venv package, and Docker and Docker
+Compose v2 when they are missing, from Ubuntu's repositories. It never replaces
+or removes an existing Docker. Leave it out if they are already installed.
 
 Management listens on loopback by default. From your workstation, open a tunnel and
 then browse to `http://127.0.0.1:3030`:

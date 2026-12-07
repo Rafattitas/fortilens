@@ -782,6 +782,65 @@ def accounting_delivery_check(report, now, freshness):
     )
 
 
+# How long logs may come only from another FortiGate or VDOM before doctor warns.
+SCOPE_WINDOW_SECONDS = 3600
+
+
+def accounting_scope_check(report, now, freshness):
+    """Whether recent logs come from the configured FortiGate and VDOM.
+
+    Records from another serial number or VDOM are received but never counted,
+    for example after the FortiGate was replaced or an HA cluster failed over
+    to a unit with another serial. Checked only when the engine reports these
+    counts and logs are arriving; otherwise None.
+    """
+    if "in_scope_records" not in report and "unscoped_records" not in report:
+        return None
+
+    def seconds(value):
+        return value / 1e9 if type(value) in (int, float) and value > 0 else None
+
+    def label(value):
+        valid = isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value)
+        return value if valid else None
+
+    delivered = seconds(report.get("last_delivery_ns"))
+    inside = seconds(report.get("last_in_scope_ns"))
+    outside = seconds(report.get("last_unscoped_ns"))
+    if delivered is None or not -30 <= now - delivered <= freshness:
+        return None
+    if inside is not None and delivered - inside <= SCOPE_WINDOW_SECONDS:
+        other = report.get("unscoped_records")
+        return check(
+            "accounting_scope",
+            "PASS",
+            "Recent logs come from the configured FortiGate and VDOM."
+            + (
+                f" {other} record(s) from another FortiGate or VDOM were received and not counted."
+                if type(other) is int and other > 0
+                else ""
+            ),
+            "accounting_scope_ok",
+        )
+    if outside is None or delivered - outside > SCOPE_WINDOW_SECONDS:
+        return None
+    serial, vdom = label(report.get("last_unscoped_devid")), label(report.get("last_unscoped_vd"))
+    source = ", ".join(
+        name + " " + value for name, value in (("serial", serial), ("VDOM", vdom)) if value
+    )
+    return check(
+        "accounting_scope",
+        "WARN",
+        "Recent logs come only from another FortiGate or VDOM"
+        + (" (" + source + ")" if source else "")
+        + ", so they are not counted. None in the last hour came from the configured FortiGate and VDOM.",
+        "accounting_source_mismatch",
+        "Check which FortiGate and VDOM send logs to this listener. After the FortiGate was replaced, or an HA cluster failed over to a unit with another serial number, usage stays uncounted: the bound serial number and VDOM change only with a reviewed migration.",
+        last_unscoped_serial=serial,
+        last_unscoped_vdom=vdom,
+    )
+
+
 def accounting_checks(report, now, freshness):
     if not isinstance(report, dict):
         raise ValueError("Invalid accounting diagnostics")
@@ -793,20 +852,41 @@ def accounting_checks(report, now, freshness):
         and -30 <= now - attempt <= freshness
     )
     ready = report.get("last_poll_ok") is True and fresh
-    result.append(
-        check(
-            "accounting_poll",
-            "PASS" if ready else "WARN",
-            "The usage engine recently processed a Loki poll."
-            if ready
-            else "A recent successful usage-engine poll was not established.",
-            "accounting_poll_ok" if ready else "accounting_poll_unavailable",
-            ""
-            if ready
-            else "Review engine reachability and its bounded-query/storage status; processing success does not certify traffic completeness.",
+    # The engine reports a fixed error code, or not_started before its first poll.
+    error = report.get("last_error")
+    if not isinstance(error, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", error):
+        error = None
+    elif error == "not_started":
+        error = None
+    if error == "accounting_storage_limit" and not ready:
+        result.append(
+            check(
+                "accounting_poll",
+                "FAIL",
+                "Usage processing has stopped: one day of raw records is larger than the accounting database limit.",
+                "accounting_storage_limit",
+                "Check free disk space, then raise Accounting Database Limit under Settings > Storage & data retention (accounting_max_bytes in site.json) and apply. Do not delete the volume to clear it.",
+            )
         )
-    )
+    else:
+        result.append(
+            check(
+                "accounting_poll",
+                "PASS" if ready else "WARN",
+                "The usage engine recently processed a Loki poll."
+                if ready
+                else "A recent successful usage-engine poll was not established."
+                + (" Last error: " + error + "." if error else ""),
+                "accounting_poll_ok" if ready else "accounting_poll_unavailable",
+                ""
+                if ready
+                else "Review engine reachability and its bounded-query/storage status; processing success does not certify traffic completeness.",
+            )
+        )
     result.append(accounting_delivery_check(report, now, freshness))
+    scope = accounting_scope_check(report, now, freshness)
+    if scope:
+        result.append(scope)
     lag = report.get("processing_lag_seconds")
     caught_up = isinstance(lag, (int, float)) and math.isfinite(lag) and 0 <= lag <= freshness
     result.append(

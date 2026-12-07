@@ -58,7 +58,10 @@ HISTORY = 300
 # delays, then every 15 minutes, for up to six hours.
 RETRY_DELAYS = (60, 120, 300, 600, 900)
 RETRY_MAX_AGE = 6 * 3600
-RETRYABLE = {"telegram_unreachable", "email_unreachable"}
+# Temporary failures: the message is queued and sent again with the retry delays.
+RETRYABLE = {"telegram_unreachable", "telegram_busy", "email_unreachable", "email_deferred"}
+# Health-check state per line and check; other states are not evidence (see line_signals).
+LINE_STATE_QUERY = 'fortigate_virtual_wan_status{state=~"up|down"}'
 # A report says its usage is incomplete when counting lags the period's end by more.
 BEHIND_NOTE_SECONDS = 300
 SLOW_LOSS_PCT = 20
@@ -187,8 +190,11 @@ MESSAGES = {
     "not_configured": "This channel is not set up.",
     "telegram_rejected": "Telegram refused the message: check the bot token and the chat ID, and that the bot was added to the chat.",
     "telegram_unreachable": "api.telegram.org could not be reached from the server.",
+    "telegram_busy": "Telegram asked to send fewer messages for now; it is tried again shortly.",
     "email_auth": "The mail server refused the user name or password.",
     "email_rejected": "The mail server refused the sender or a recipient.",
+    "email_deferred": "The mail server asked to try again later; it is tried again shortly.",
+    "email_partial": "The mail server refused some recipients; the others received the message.",
     "email_unreachable": "The mail server could not be reached, or TLS failed.",
 }
 
@@ -209,6 +215,9 @@ def send_telegram(token, chat_id, text, *, opener=None, timeout=15):
         with opener.open(request, timeout=timeout) as response:
             result = json.loads(response.read(65536) or b"{}")
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            # Too many messages (a group allows about 20 a minute): temporary.
+            raise DeliveryError("telegram_busy") from None
         raise DeliveryError(
             "telegram_rejected" if 400 <= exc.code < 500 else "telegram_unreachable"
         ) from None
@@ -228,6 +237,7 @@ def send_email(c, password, subject, text, *, smtp=smtplib, timeout=20, html_bod
     if html_body:
         message.add_alternative(html_body, subtype="html")
     context = ssl.create_default_context()
+    refused = {}
     try:
         if e["security"] == "tls":
             client = smtp.SMTP_SSL(e["host"], e["port"], timeout=timeout, context=context)
@@ -238,13 +248,25 @@ def send_email(c, password, subject, text, *, smtp=smtplib, timeout=20, html_bod
                 client.starttls(context=context)
             if e["user"]:
                 client.login(e["user"], password or "")
-            client.send_message(message)
+            refused = client.send_message(message) or {}
     except smtplib.SMTPAuthenticationError:
         raise DeliveryError("email_auth") from None
-    except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
-        raise DeliveryError("email_rejected") from None
+    # 4xx replies (greylisting, a full mailbox, too many connections) are temporary.
+    except smtplib.SMTPRecipientsRefused as exc:
+        # Nobody received it, so a retry repeats it to no one: one temporary
+        # refusal (a greylisted valid address next to a mistyped one) is enough.
+        codes = [code for code, _ in exc.recipients.values()]
+        temporary = any(400 <= code < 500 for code in codes)
+        raise DeliveryError("email_deferred" if temporary else "email_rejected") from None
+    except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
+        raise DeliveryError(
+            "email_deferred" if 400 <= exc.smtp_code < 500 else "email_rejected"
+        ) from None
     except (smtplib.SMTPException, OSError, ssl.SSLError, ValueError, http.client.HTTPException):
         raise DeliveryError("email_unreachable") from None
+    if refused:
+        # The others received it, so it is not sent again; the refusal is recorded.
+        raise DeliveryError("email_partial")
 
 
 def send(c, secrets, channel, subject, text, **kwargs):
@@ -662,7 +684,15 @@ def line_signals(query, site, *, delay_baseline, traffic_baseline, at_work):
             for n in names
             for r in ("line_down", "line_slow", "line_starved")
         ]
-    status = _by(query('fortigate_virtual_wan_status{state="up"}'), "interface", "sla")
+    # Each check reports one state per line. Only an explicit up or down is
+    # evidence: "error" means the line is not one of that check's members and
+    # "disable" means the member is turned off, neither of which is an outage.
+    status = {}
+    for (iface, sla, state), value in _by(
+        query(LINE_STATE_QUERY), "interface", "sla", "state"
+    ).items():
+        if value >= 1:
+            status[(iface, sla)] = state == "up"
     loss = _by(
         query("avg_over_time(fortigate_virtual_wan_packet_loss_ratio[10m]) * 100"),
         "interface",
@@ -693,8 +723,9 @@ def line_signals(query, site, *, delay_baseline, traffic_baseline, at_work):
     preferred = site.get("sla", "")
     out = []
     for name in names:
+        # sla -> True (up) or False (down), for the checks that judge this line.
         checks = {sla: v for (i, sla), v in status.items() if i == name}
-        down = None if not checks else max(checks.values()) < 1
+        down = None if not checks else not any(checks.values())
         out.append(
             {
                 "rule": "line_down",
@@ -777,14 +808,14 @@ def line_signals(query, site, *, delay_baseline, traffic_baseline, at_work):
                 or f"Download {rx.get((name,), 0):.1f}, upload {tx.get((name,), 0):.1f} Mbps.",
             }
         )
-        states = set(v >= 1 for v in checks.values())
+        states = set(checks.values())
         out.append(
             {
                 "rule": "checks_disagree",
                 "subject": name,
                 "bad": None if len(checks) < 2 else len(states) > 1,
                 "text": "Its health checks give opposite answers: "
-                + ", ".join(f"{k} {'up' if v >= 1 else 'down'}" for k, v in sorted(checks.items()))
+                + ", ".join(f"{k} {'up' if v else 'down'}" for k, v in sorted(checks.items()))
                 + ". This is a check problem, not an outage.",
             }
         )
@@ -1006,26 +1037,34 @@ def report_window(kind, now, zone, last_daily=None):
 def isp_lines(query_range, names, start, end, preferred, *, step=300):
     """Per line, for its provider: time it worked, outages and degraded periods.
 
-    Down means no health check reported the line alive. Each interval holds
-    the share of its scrapes the line was alive, so an outage shorter than the
-    interval still shows, with the minutes it was actually down. Loss is the configured
-    check when it covers the line, otherwise the line's best check, as on the
-    Internet links page. Intervals without samples count as unobserved.
+    Down means a health check reported the line down and none reported it
+    alive. Each interval holds the share of its scrapes the line was alive, so
+    an outage shorter than the interval still shows, with the minutes it was
+    actually down. Loss is the configured check when it covers the line,
+    otherwise the line's best check, as on the Internet links page. Intervals
+    without samples, or in which no check said up or down (a member that is
+    disabled or not in any check), count as unobserved.
     """
     out = []
     window = f"[{step}s]"
     for name in names:
         where = 'interface="' + name + '"'
-        alive = query_range(
-            'max(avg_over_time(fortigate_virtual_wan_status{state="up",'
-            + where
-            + "}"
-            + window
-            + "))",
-            start,
-            end,
-            step,
-        )
+
+        def share(state):
+            return query_range(
+                "max(avg_over_time(fortigate_virtual_wan_status{state="
+                + json.dumps(state)
+                + ","
+                + where
+                + "}"
+                + window
+                + "))",
+                start,
+                end,
+                step,
+            )
+
+        alive, dead = share("up"), share("down")
         loss = query_range(
             "avg_over_time(fortigate_virtual_wan_packet_loss_ratio{"
             + where
@@ -1057,7 +1096,18 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
             end,
             step,
         )
-        values = {int(float(t)): float(v) for t, v in alive}
+        up_share = {int(float(t)): float(v) for t, v in alive}
+        down_share = {int(float(t)): float(v) for t, v in dead}
+        # The part of each interval in which a check said up or down. A member
+        # turned off or on part way through is unobserved for the rest of it.
+        observed = {
+            t: min(1.0, up_share.get(t, 0.0) + down_share.get(t, 0.0))
+            for t in set(up_share) | set(down_share)
+            if up_share.get(t, 0.0) > 0 or down_share.get(t, 0.0) > 0
+        }
+        # Up as a share of the observed time, and the share of the interval it was down.
+        values = {t: min(1.0, up_share.get(t, 0.0) / o) for t, o in observed.items()}
+        downtime = {t: o - min(up_share.get(t, 0.0), o) for t, o in observed.items()}
         lost = {int(float(t)): float(v) for t, v in loss}
         late = {int(float(t)): float(v) for t, v in delay}
         times = sorted(values)
@@ -1075,7 +1125,7 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
                 run = [t] if t is not None and flag(t) else []
             return found
 
-        outages = runs(lambda t: values[t] < 1, 2 * 60, lambda t: (1 - values[t]) * step)
+        outages = runs(lambda t: downtime[t] > 0, 2 * 60, lambda t: downtime[t] * step)
         degraded = runs(lambda t: values[t] >= 1 and lost.get(t, 0) >= 5, 20 * 60)
         up = [t for t in times if values[t] >= 1]
         up_loss = [lost[t] for t in up if t in lost]
@@ -1084,7 +1134,9 @@ def isp_lines(query_range, names, start, end, preferred, *, step=300):
             {
                 "interface": name,
                 "observed_pct": 100 * len(times) / expected,
-                "up_pct": 100 * sum(min(1.0, values[t]) for t in times) / len(times)
+                "up_pct": 100
+                * sum(observed[t] - downtime[t] for t in times)
+                / sum(observed.values())
                 if times
                 else None,
                 "avg_loss_pct": statistics.fmean(up_loss) if up_loss else None,

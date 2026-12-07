@@ -155,18 +155,32 @@
             coverage_pct: 100 * known.length / buckets.length, speed: name === 'uplink-a' ? {down_mbps: 100, up_mbps: 20} : null};
         })};
     }
-    // Generic example site names only; one site selected.
+    // Generic example site names only; the overview until a site is selected, as on a server.
     function websites(url) {
       const sites = [['video.example', 9.6, 0.42, 6], ['cloud-storage.example', 3.1, 2.6, 4], ['office.example', 4.2, 1.1, 8], ['news.example', 1.2, 0.08, 7], ['ai-assistant.example', 0.9, 0.21, 3], ['software-updates.example', 0.8, 0.02, 8], ['maps.example', 0.31, 0.04, 5], ['mail.example', 0.22, 0.09, 8]]
         .map(([site, d, u, n]) => ({site, download_bytes: Math.round(d * 1e9), upload_bytes: Math.round(u * 1e9), total_bytes: Math.round((d + u) * 1e9), records: 200, devices: n}));
-      const selected = url.searchParams.get('site') || 'video.example', total = sum(sites, 'total_bytes');
+      const selected = url.searchParams.get('site') || '', total = sum(sites, 'total_bytes');
       const share = [0.46, 0.21, 0.14, 0.09, 0.06, 0.04];
       const rows = selected ? devices.slice(0, 6).map((d, i) => ({device_id: d.device_id, hostname: d.hostname, ip: d.ip, mac: d.mac, identity_kind: 'MAC', vlans: d.vlans, profile: null,
         download_bytes: Math.round(9.6e9 * share[i]), upload_bytes: Math.round(0.42e9 * share[i]), total_bytes: Math.round(10.02e9 * share[i]), records: 40})) : [];
       return {start_utc: new Date((seconds - 6 * day) * 1000).toISOString(), end_utc: new Date(now).toISOString(), first_day: dateOf(seconds - 6 * day), last_day: dateOf(seconds), timezone: 'UTC',
-        enabled: true, since_ns: (seconds - 40 * day) * 1e9, retention_days: 90, site: selected, sites, devices: rows, truncated: false,
+        enabled: true, since_ns: (seconds - 40 * day) * 1e9, retention_days: 90, site: selected || null, sites, devices: rows, truncated: false,
         summary: {total_bytes: total, sites: sites.length, top_site: sites[0].site, internet_bytes: Math.round(total / 0.82), coverage: 0.82},
         note: 'Synthetic website rows.', period: url.searchParams.get('period') || 'week'};
+    }
+    // Invented account names only; one person selected.
+    function people(url) {
+      const owners = [['j.rivera', [0, 4], 21.4], ['m.chen', [1], 18.2], ['a.okafor', [2], 12.9], ['s.novak', [2, 6], 4.6], ['l.haddad', [4], 2.3]];
+      const rows = owners.map(([person, ids, gb], i) => ({person, download_bytes: Math.round(gb * 0.88e9), upload_bytes: Math.round(gb * 0.12e9), total_bytes: Math.round(gb * 1e9), records: 300 - i * 40,
+        devices: ids.length, device_names: ids.map(n => devices[n].hostname), last_event_ns: (seconds - i * 900) * 1e9}));
+      const selected = url.searchParams.get('person') || '', owner = owners.find(o => o[0] === selected);
+      const rowsFor = owner ? owner[1].map((n, i) => {const d = devices[n], part = i ? 0.3 : 0.7; return {device_id: d.device_id, hostname: d.hostname, ip: d.ip, mac: d.mac, identity_kind: d.identity_kind, vlans: d.vlans, profile: {person: selected, person_ns: (seconds - 900) * 1e9, vendor: 'Example', os: 'Windows', type: 'Computer'},
+        download_bytes: Math.round(owner[2] * 0.88e9 * part), upload_bytes: Math.round(owner[2] * 0.12e9 * part), total_bytes: Math.round(owner[2] * 1e9 * part), records: 80, last_event_ns: (seconds - 900) * 1e9};}) : [];
+      const total = sum(rows, 'total_bytes');
+      return {start_utc: new Date((seconds - 6 * day) * 1000).toISOString(), end_utc: new Date(now).toISOString(), first_day: dateOf(seconds - 6 * day), last_day: dateOf(seconds), timezone: 'UTC',
+        since_ns: (seconds - 20 * day) * 1e9, person: selected || null, people: rows, devices: rowsFor, truncated: false,
+        summary: {total_bytes: total, people: rows.length, top_person: rows[0].person, devices: 6, internet_bytes: Math.round(total / 0.71), coverage: 0.71},
+        note: 'Synthetic people rows.', period: url.searchParams.get('period') || 'week'};
     }
     const inventory = () => ({schema_version: 1, collected_at: new Date(now - 600000).toISOString(), interfaces: [
       ...vlans.filter(v => v.vlan_id).map(v => ({name: v.interface, vdom: 'root', type: 'vlan', vlan_id: v.vlan_id, parent: 'internal', role: 'lan'})),
@@ -345,6 +359,7 @@
         '/api/inventory': () => inventory(),
         '/api/live': () => live(jitter),
         '/api/websites': () => websites(url),
+        '/api/people': () => people(url),
       };
       return routes[p] ? {status: 200, payload: routes[p]()} : null;
     }

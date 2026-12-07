@@ -54,6 +54,7 @@ class Host:
         self.tokens = itertools.count()
         self.account_created = options.get("account", True)
         self.registry = options.get("registry")
+        self.apt_installed = False
 
     def norm(self, value):
         text = str(value)
@@ -81,9 +82,17 @@ class Host:
         code = 0
         if args[:4] == ("systemctl", "is-active", "--quiet", "fortilens-web") and len(args) == 4:
             code = 0 if self.options.get("web_active") else 3
+        if args == ("docker", "compose", "version") and self.options.get("compose_missing"):
+            code = 0 if self.apt_installed else 1
         if args[:1] == ("useradd",):
             self.account_created = True
+        if args[:2] == ("apt-get", "install"):
+            self.apt_installed = True
         return subprocess.CompletedProcess(list(args), code, "", "")
+
+    def which(self, name):
+        missing = name == self.options.get("missing") and not self.apt_installed
+        return None if missing else "/usr/bin/" + name
 
     def put(self, path, data, mode=0o600, uid=0, gid=0):
         text = data.decode("utf-8") if isinstance(data, bytes) else data
@@ -361,7 +370,6 @@ class InstallFlowCharacterization(unittest.TestCase):
             ),
             PROTOCOL_TLS_SERVER=object(),
         )
-        missing = options.get("missing")
         output = io.StringIO()
         with contextlib.ExitStack() as stack:
             enter = stack.enter_context
@@ -372,13 +380,8 @@ class InstallFlowCharacterization(unittest.TestCase):
             enter(
                 patch.object(install.platform, "machine", lambda: options.get("machine", "x86_64"))
             )
-            enter(
-                patch.object(
-                    install.shutil,
-                    "which",
-                    lambda name: None if name == missing else "/usr/bin/" + name,
-                )
-            )
+            enter(patch.object(install.shutil, "which", host.which))
+            enter(patch.object(install, "venv_available", lambda: not options.get("no_venv")))
             enter(patch.object(install, "run", host.run))
             enter(patch.object(install, "put", host.put))
             enter(patch.object(install, "saved_metadata", host.saved_metadata))
@@ -437,6 +440,30 @@ class InstallFlowCharacterization(unittest.TestCase):
         for name in SCENARIOS:
             with self.subTest(scenario=name):
                 self.assertEqual(expected[name], actual[name])
+
+    def test_dependencies_install_docker_only_where_it_is_missing(self):
+        # docker.io conflicts with Docker's own docker-ce; apt must never remove it.
+        arguments = ["--prefix", "{P}", "--data", "{D}", "--install-dependencies"]
+        base = ["python3-venv", "ca-certificates", "tzdata"]
+        cases = {
+            "docker and compose installed": ({}, base),
+            "compose missing": ({"compose_missing": True}, base + ["docker-compose-v2"]),
+            "docker missing": ({"missing": "docker"}, base + ["docker.io", "docker-compose-v2"]),
+        }
+        for name, (options, packages) in cases.items():
+            with self.subTest(name):
+                result = self.outcome(arguments, options)
+                self.assertIsNone(result["refusal"])
+                commands = [e[1:] for e in result["events"] if e[:2] == ["run", "apt-get"]]
+                self.assertEqual(
+                    commands,
+                    [["apt-get", "update"], ["apt-get", "install", "-y", "--no-remove", *packages]],
+                )
+
+    def test_a_missing_venv_module_names_the_package(self):
+        result = self.outcome(["--prefix", "{P}", "--data", "{D}"], {"no_venv": True})
+        self.assertIn("python3-venv", result["refusal"])
+        self.assertFalse([e for e in result["events"] if e[0] == "put"])
 
     def test_refusal_scenarios_refuse_and_the_others_finish(self):
         expected = json.loads(GOLDEN.read_text(encoding="utf-8")) if GOLDEN.exists() else {}

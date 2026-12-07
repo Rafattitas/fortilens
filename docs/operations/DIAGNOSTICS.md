@@ -57,8 +57,9 @@ the native FortiGate UDP profile.
 | Check | What it looks at | When it is not `PASS` |
 |---|---|---|
 | `accounting_api` | The reporting service's own diagnostics request. | `FAIL`: it rejected or failed the request. `UNKNOWN`: its diagnostics are unavailable. |
-| `accounting_poll` | Whether the engine recently processed a poll. | `WARN`: no recent successful poll; review the engine's reachability and storage. |
+| `accounting_poll` | Whether the engine recently processed a poll, and its last error. | `FAIL`: processing stopped at the accounting database limit (`accounting_storage_limit`); raise the limit after checking disk space. `WARN`: no recent successful poll; the message names the last error. Review the engine's reachability and storage. |
 | `accounting_delivery` | When a usage log last arrived. | `WARN`: the latest delivery is old or future-dated; check `clock_offset`. `UNKNOWN`: no delivery has been observed. Neither means zero usage. |
+| `accounting_scope` | Appears while logs arrive: whether recent ones come from the configured FortiGate and VDOM. | `WARN`: for an hour, logs came only from another serial number or VDOM, which the message names, so nothing was counted. Typical after a FortiGate replacement or an HA failover to a unit with another serial; the bound serial changes only with a reviewed migration. |
 | `accounting_lag` | How far processing is behind the present. | `WARN`: catching up, for example during the first backfill. |
 | `accounting_metadata` | Whether the FortiGate's interface inventory is available. | `WARN`: not established; review read permissions and VDOM. Segments are never inferred from subnets. |
 | `accounting_inventory_permissions` | Appears when the inventory API rejected the request. | `FAIL`: review the API account and its VDOM scope. |

@@ -252,6 +252,60 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(u.ServiceError):
             engine.read_device("/api/v2/monitor/firewall/session", {})
 
+    def test_a_failing_or_busy_fortigate_is_not_asked_by_every_waiting_page(self):
+        calls = []
+
+        def failing(base, route, params=None, **kwargs):
+            calls.append(route)
+            raise OSError("synthetic: unreachable")
+
+        with tempfile.TemporaryDirectory() as root:
+            token = Path(root, "token")
+            token.write_text("synthetic-token\n")
+            engine = u.Engine(self.store, token_file=str(token), config_root=root, fetch=failing)
+            engine.config = {
+                **engine.config,
+                "fortigate_host": "192.0.2.1",
+                "api_port": 443,
+                "vdom": "root",
+                "confirmed_wan_interfaces": ["wan1"],
+                "api_tls_verify": True,
+            }
+            with self.assertRaises(u.ServiceError):
+                engine.live(now=100.0)
+            asked = len(calls)
+            self.assertGreater(asked, 0)
+            # The failure is remembered for a few seconds like a result.
+            with self.assertRaises(u.ServiceError):
+                engine.live(now=102.0)
+            self.assertEqual(len(calls), asked)
+            with self.assertRaises(u.ServiceError):
+                engine.live(now=106.0)
+            self.assertGreater(len(calls), asked)
+            # While another read holds the FortiGate, a waiting page gets the last
+            # result, or "busy" when there is none recent, instead of queueing behind it.
+            engine._live_cache = (150.0, json.dumps({"id": "last"}))
+            with mock.patch.object(u, "LIVE_WAIT_SECONDS", 0.01):
+                engine.live_lock.acquire()
+                try:
+                    self.assertEqual(engine.live(now=200.0), {"id": "last"})
+                    # A reading from before an outage is not shared: the
+                    # heavy-device alert must not act on it.
+                    engine._live_cache = (50.0, json.dumps({"id": "old"}))
+                    with self.assertRaisesRegex(u.ServiceError, "reports_busy"):
+                        engine.live(now=200.0)
+                    engine._live_cache = None
+                    with self.assertRaisesRegex(u.ServiceError, "reports_busy"):
+                        engine.live(now=200.0)
+                    # A caller's time was read before the wait: the wait counts
+                    # toward the reading's age.
+                    engine._live_cache = (150.0, json.dumps({"id": "last"}))
+                    with mock.patch.object(u.time, "monotonic", side_effect=[1000.0, 1015.0]):
+                        with self.assertRaisesRegex(u.ServiceError, "reports_busy"):
+                            engine.live(now=200.0)
+                finally:
+                    engine.live_lock.release()
+
     def test_console_and_page_expose_live_usage(self):
         import portal
 

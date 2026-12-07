@@ -4,7 +4,7 @@ Raw logs remain in Loki. This module stores only allowlisted accounting fields.
 Traffic completeness and exact packet-time allocation are never inferred.
 """
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import date as calendar_date, datetime, timedelta, timezone, tzinfo
 from contextlib import contextmanager
 import functools
@@ -26,7 +26,9 @@ FIELDS = set(
 # Descriptive labels kept beside a record. They never enter event or delivery
 # identities, so a record re-read across an upgrade keeps its identity and is
 # never counted twice. They never change byte arithmetic either.
-META_FIELDS = frozenset("app appid appcat apprisk dstcountry osname srchwvendor devtype".split())
+META_FIELDS = frozenset(
+    "app appid appcat apprisk dstcountry osname srchwvendor devtype user unauthuser".split()
+)
 APP_SCHEMA = """CREATE TABLE IF NOT EXISTS app_daily(day TEXT NOT NULL,device TEXT NOT NULL,vlan TEXT NOT NULL,
 app TEXT NOT NULL,category TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(day,device,vlan,app,category))"""
 # Latest FortiGate device-detection labels per endpoint identity. Descriptive
@@ -56,7 +58,59 @@ SITE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS session_site_stamp ON session_site(event_ns)",
 )
 SITE_DAYS = 90
+# Session links examined per statement when the ledger is pruned (see
+# Store._prune_site_links).
+SITE_LINK_PAGE = 512
 SITE_SOURCES = frozenset({"app-ctrl", "webfilter"})
+# People. A FortiGate that knows who signed in at an address (FSSO, for example
+# Active Directory polling) names that person in the `user` field of its traffic
+# logs (`unauthuser` when no policy asked for the sign-in). The name is a label of
+# the record, like an application: it never enters an identity, and a session's
+# counted bytes are added to day × device × VLAN × person rows. Records without a
+# name add nothing, so person totals are the named part of device totals.
+PERSON_SCHEMA = """CREATE TABLE IF NOT EXISTS person_daily(day TEXT NOT NULL,device TEXT NOT NULL,vlan TEXT NOT NULL,
+person TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(day,device,vlan,person))"""
+PERSON_INDEXES = ("CREATE INDEX IF NOT EXISTS person_daily_person ON person_daily(person,day)",)
+# Every table and index kept beside the ledger and daily/quality/state. A writer
+# creates them; accounting_migrate.py copies and verifies each of their tables.
+DERIVED_SCHEMA = (
+    APP_SCHEMA,
+    PROFILE_SCHEMA,
+    APP_CATALOG_SCHEMA,
+    SITE_SCHEMA,
+    SESSION_SITE_SCHEMA,
+    PERSON_SCHEMA,
+    *APP_INDEXES,
+    *SITE_INDEXES,
+    *PERSON_INDEXES,
+)
+
+
+def person_name(labels):
+    """The person a record names, case-folded, or None.
+
+    Account names are not case-sensitive, and FortiGate may log the same account
+    in capitals from one source and in lower case from another.
+    """
+    for key in ("user", "unauthuser"):
+        name = " ".join(str(labels.get(key) or "").split()).casefold()
+        if name and len(name) <= 256 and name.isprintable():
+            return name
+    return None
+
+
+def catalog_entry(labels):
+    """The application catalog entry a record's labels give, or None."""
+    appid = labels.get("appid", "")
+    if appid.isdigit() and appid != "0" and labels.get("app"):
+        return {
+            "app": labels["app"],
+            "category": labels.get("appcat", ""),
+            "risk": labels.get("apprisk", ""),
+        }
+    return None
+
+
 # Public suffixes under which the registrable name has three labels. A short
 # list, not the full Public Suffix List: other two-level suffixes show one level
 # too short (for example "example.co.xx" as "co.xx").
@@ -113,6 +167,46 @@ UINT64 = 2**64 - 1
 NS = 1000000000
 # Free pages kept for reuse before space goes back to the filesystem.
 RECLAIM_RESERVE_BYTES = 256 * 1024**2
+# Pruning runs in steps (Store.prune_step), each in its own transaction, so the
+# service stores batches between them. A step stops after about this many rows,
+# or earlier at the time limit its caller gives.
+PRUNE_STEP_ROWS = 20000
+# Rows a prune step reads or deletes per statement.
+PRUNE_PAGE = 512
+PRUNE_PHASES = ("sessions", "links", "anchors", "deliveries", "skipped", "summary")
+# Summary tables a prune pass trims, in this order; site_daily keeps at most SITE_DAYS.
+SUMMARY_TABLES = ("daily", "app_daily", "person_daily", "site_daily", "quality")
+# A session with more retained events derives only its newest ones again.
+SESSION_EVENTS_LIMIT = 10000
+LONG_SESSION_FLAG = "long_session_partly_recomputed"
+# A session derived in full with at least this many retained events keeps a
+# footprint in memory, so its next records are derived alone (the tail path)
+# instead of the whole session again. None derives every session in full.
+TAIL_MIN_EVENTS = 16
+# Footprints kept, least recently used dropped first, and their total size.
+# Each is a few kilobytes: about 6 KiB for a long session on a busy site.
+FOOTPRINT_LIMIT = 8192
+FOOTPRINT_BYTES = 32 * 1024**2
+# A session touching more summary rows, or with more label entries to replay,
+# keeps no footprint and is always derived in full.
+FOOTPRINT_MAX_ROWS = 64
+FOOTPRINT_MAX_RUNS = 16
+# The summary tables a session's facts are counted in.
+SHADOW_TABLES = ("quality", "daily", "app_daily", "site_daily", "person_daily")
+# The labels a device profile or its person is taken from.
+STUB_LABELS = (*PROFILE_LABELS, "user", "unauthuser")
+DAILY_REPRESENTATIVE = ("event_ns", "hostname", "ip", "mac", "source_interface", "identity_kind")
+APP_REPRESENTATIVE = ("event_ns", "hostname", "ip", "mac", "identity_kind")
+# Fields the full path reads or rewrites in a stored summary row when it takes
+# facts out and adds them back. A row missing one makes the full path fail or
+# add the field at the end of the row, so the tail path leaves that row to it.
+AMOUNTS = ("upload_bytes", "download_bytes", "pending_upload_bytes", "pending_download_bytes")
+ROW_KEYS = {
+    "daily": (*AMOUNTS, "records", "flag_counts", *DAILY_REPRESENTATIVE),
+    "app_daily": (*AMOUNTS, "records", "risk", *APP_REPRESENTATIVE),
+    "site_daily": ("upload_bytes", "download_bytes", "records", "first_event_ns", "event_ns"),
+    "person_daily": ("upload_bytes", "download_bytes", "records", "first_event_ns", "event_ns"),
+}
 
 
 class ReportTooLarge(Exception):
@@ -224,6 +318,39 @@ def zone_of(config):
     return config.get("_zone") or tz(config["accounting_timezone"])
 
 
+def unscoped(fields, config):
+    """A record from another VDOM, or from another FortiGate once a serial is bound.
+
+    Such records are received and classified UNSCOPED_SOURCE; they never count.
+    """
+    return fields.get("vd") != config.get("vdom") or bool(
+        config.get("expected_devid") and fields.get("devid") != config["expected_devid"]
+    )
+
+
+def source_label(value):
+    """A serial number or VDOM name read from a log, or None if it is not one."""
+    valid = isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value)
+    return value if valid else None
+
+
+def note_scope(scope, event, config):
+    """Count one newly delivered record as in or out of scope, for doctor."""
+    stamp, fields = event["record_ns"], event["fields"]
+    if not unscoped(fields, config):
+        scope["in_scope_records"] += 1
+        if scope["last_in_scope_ns"] is None or stamp > scope["last_in_scope_ns"]:
+            scope["last_in_scope_ns"] = stamp
+        return
+    scope["unscoped_records"] += 1
+    if scope["last_unscoped"] is None or stamp >= scope["last_unscoped"]["record_ns"]:
+        scope["last_unscoped"] = {
+            "record_ns": stamp,
+            "devid": source_label(fields.get("devid")),
+            "vd": source_label(fields.get("vd")),
+        }
+
+
 def contract_change_allowed(existing, contract):
     """Forward-only changes an existing store accepts.
 
@@ -274,6 +401,17 @@ def zone_fields(config, at_ns):
         else ("Etc/GMT%s%d" % ("-" if offset > 0 else "+", hours) if not rest else "UTC")
     )
     return {"timezone": name, "timezone_label": "FortiGate time (" + offset_label(offset) + ")"}
+
+
+def day_start_ns(day, zone):
+    """When the local `day` starts. Where a clock change skips midnight, as on
+    Egypt's spring-forward day, the day starts at its first existing time."""
+    return timestamp_ns(datetime.combine(day, datetime.min.time(), zone).isoformat())
+
+
+def starts_day(ns, zone):
+    """True when `ns` is the first instant of its local day."""
+    return ns == day_start_ns(datetime.fromtimestamp(ns // NS, zone).date(), zone)
 
 
 def period_bounds(period, at, zone, *, start=None, end=None):
@@ -592,10 +730,22 @@ def event_order(event):
     )
 
 
-def derive_session(events, inventory, config):
+def derive_session(events, inventory, config, *, start=None, end=None):
+    """Derive one fact per event of a session, in event order.
+
+    The derivation is a left fold: only seven values pass from one event to
+    the next. `start` resumes a fold from those values, and `end` (a dict)
+    receives them after the last event. Deriving events A, then events B from
+    A's end state, gives the same facts as deriving A and B together whenever
+    every event of B sorts after every event of A.
+    """
     zone = zone_of(config)
     previous, ended, generation, previous_time, previous_duration = {}, False, None, None, None
     previous_start, previous_mac = None, None
+    if start is not None:
+        previous, ended, generation = dict(start["previous"]), start["ended"], start["generation"]
+        previous_time, previous_duration = start["previous_time"], start["previous_duration"]
+        previous_start, previous_mac = start["previous_start"], start["previous_mac"]
     results = []
     for event in sorted(events, key=event_order):
         f, flags = event["fields"], []
@@ -651,9 +801,7 @@ def derive_session(events, inventory, config):
         )
         if evidence:
             flags.extend(evidence.get("flags", []))
-        if f.get("vd") != config.get("vdom") or (
-            config.get("expected_devid") and f.get("devid") != config["expected_devid"]
-        ):
+        if unscoped(f, config):
             cls = "UNSCOPED_SOURCE"
         if unsupported(f):
             cls = "UNSUPPORTED_RECORD"
@@ -750,6 +898,16 @@ def derive_session(events, inventory, config):
             inferred_start,
             current_mac,
             f.get("logid") == "0000000013",
+        )
+    if end is not None:
+        end.update(
+            previous=dict(previous),
+            ended=ended,
+            generation=generation,
+            previous_time=previous_time,
+            previous_duration=previous_duration,
+            previous_start=previous_start,
+            previous_mac=previous_mac,
         )
     return results
 
@@ -923,15 +1081,17 @@ class StoreReports:
             == self.db.execute(count.format("app_daily"), (day,)).fetchone()[0]
         )
 
-    def _iter_app_rows(self, start, end):
-        """Whole days from `app_daily`; partial edges from retained facts and labels."""
+    def _iter_app_rows(self, start, end, deadline=None):
+        """Whole days from `app_daily`; partial edges from retained facts and labels.
+
+        Reading retained facts is the one unbounded step; past `deadline`
+        (a `time.monotonic()` value) it stops with ReportTooLarge, as reports do.
+        """
         zone = self.zone()
         start_local = datetime.fromtimestamp(start // NS, zone)
         end_local = datetime.fromtimestamp(end // NS, zone)
         first_full = start_local.date() + (
-            timedelta(days=1)
-            if (start_local.hour or start_local.minute or start_local.second or start % NS)
-            else timedelta()
+            timedelta() if starts_day(start, zone) else timedelta(days=1)
         )
         last_full_end = end_local.date()
         whole = (
@@ -997,7 +1157,11 @@ class StoreReports:
                         partial = True
                 if not partial:
                     continue
-                for fact, labels in self.ledger.range_facts_labels(a, b):
+                for count, (fact, labels) in enumerate(self.ledger.range_facts_labels(a, b)):
+                    if deadline is not None and count % 1000 == 0 and time.monotonic() > deadline:
+                        raise ReportTooLarge(
+                            "Partial-day application detail did not finish in time"
+                        )
                     if fact["classification"] != "INTERNET":
                         continue
                     app, category = labels.get("app", ""), labels.get("appcat", "")
@@ -1012,7 +1176,16 @@ class StoreReports:
                     }
 
     def applications(
-        self, start, end, *, app=None, category=None, device=None, vlan=None, history=False
+        self,
+        start,
+        end,
+        *,
+        app=None,
+        category=None,
+        device=None,
+        vlan=None,
+        history=False,
+        deadline=None,
     ):
         """Recorded Internet bytes by application and category for [start,end).
 
@@ -1038,7 +1211,7 @@ class StoreReports:
             for column in columns:
                 target[column] += row[column]
 
-        for row in self._iter_app_rows(start, end):
+        for row in self._iter_app_rows(start, end, deadline):
             if vlan and row["vlan"]["key"] != vlan or device and row["device_id"] != device:
                 continue
             if row["app"] == "" and row["category"] == "":
@@ -1171,11 +1344,11 @@ class StoreReports:
             )
         return result
 
-    def site_days(self, start, end, now):
-        """The calendar days a website report covers, or ValueError.
+    def site_days(self, start, end, now, what="Website"):
+        """The calendar days a website (or people) report covers, or ValueError.
 
-        Website totals are kept per day. A period must start at midnight and end
-        at midnight, or end inside the current day ("so far today").
+        Website and person totals are kept per day. A period must start at
+        midnight and end at midnight, or end inside the current day ("so far today").
         """
         zone = self.zone()
         start, end = timestamp_ns(start), timestamp_ns(end)
@@ -1185,25 +1358,72 @@ class StoreReports:
             datetime.fromtimestamp(start // NS, zone),
             datetime.fromtimestamp(end // NS, zone),
         )
-
-        def midnight(moment, ns):
-            return (moment.hour, moment.minute, moment.second) == (0, 0, 0) and ns % NS == 0
-
-        if not midnight(first, start):
+        if not starts_day(start, zone):
             raise ValueError(
-                "Website totals are kept per day; choose a period that starts at midnight"
+                what + " totals are kept per day; choose a period that starts at midnight"
             )
-        if midnight(last, end):
+        if starts_day(end, zone):
             final = last.date() - timedelta(days=1)
         elif last.date() == datetime.fromtimestamp(timestamp_ns(now) // NS, zone).date():
             final = last.date()
         else:
             raise ValueError(
-                "Website totals are kept per day; choose a period that ends at midnight"
+                what + " totals are kept per day; choose a period that ends at midnight"
             )
         return first.date().isoformat(), final.isoformat()
 
-    def websites(self, start, end, *, now, site=None, device=None, vlan=None, limit=500):
+    def _labelled_coverage(self, table, since_ns, first, last, device, vlan, deadline=None):
+        """``(labelled bytes, Internet bytes)`` on the days a labelled roll-up covers.
+
+        `table` (site_daily, person_daily) started at `since_ns`. Its first day's
+        daily row also holds usage from before that moment, so on that day only
+        facts from then on are compared while the ledger still has them; once it
+        does not, the day is left out on both sides. Reading those facts is the
+        one unbounded step: past `deadline` (a `time.monotonic()` value) both
+        values are unknown, so the caller's lock is never held longer.
+        """
+        zone = self.zone()
+        since = datetime.fromtimestamp(since_ns // NS, zone).date()
+
+        def counted(source, low):
+            where, values = ["day>=?", "day<=?"], [low, last]
+            for column, value in (("device", device), ("vlan", vlan)):
+                if value:
+                    where.append(column + "=?")
+                    values.append(value)
+            return self.db.execute(
+                "SELECT COALESCE(SUM(json_extract(payload,'$.upload_bytes')+json_extract(payload,'$.download_bytes')),0) FROM "
+                + source
+                + " WHERE "
+                + " AND ".join(where),
+                values,
+            ).fetchone()[0]
+
+        if since.isoformat() < first:
+            return counted(table, first), counted("daily", first)
+        next_day = since + timedelta(days=1)
+        if since_ns >= self.state("ledger_floor_ns", 0):
+            day_end = timestamp_ns(
+                datetime.combine(next_day, datetime.min.time(), zone).isoformat()
+            )
+            internet = counted("daily", next_day.isoformat())
+            for count, (fact, _) in enumerate(self.ledger.range_facts_labels(since_ns, day_end)):
+                if deadline is not None and count % 1000 == 0 and time.monotonic() > deadline:
+                    # Unknown, not a share of the records read so far.
+                    return None, None
+                if (not device or fact["device_id"] == device) and (
+                    not vlan or fact["vlan"]["key"] == vlan
+                ):
+                    internet += fact["upload_bytes"] + fact["download_bytes"]
+            return counted(table, since.isoformat()), internet
+        if next_day.isoformat() > last:
+            # Nothing comparable is left in the period: unknown, not zero.
+            return None, None
+        return counted(table, next_day.isoformat()), counted("daily", next_day.isoformat())
+
+    def websites(
+        self, start, end, *, now, site=None, device=None, vlan=None, limit=500, deadline=None
+    ):
         """Recorded Internet bytes by website for whole days, from `site_daily`.
 
         Only sessions whose site FortiGate logged (Application Control or Web
@@ -1305,49 +1525,156 @@ class StoreReports:
         total = sum(x["total_bytes"] for x in rows)
         internet = None
         if since and since <= last:
-
-            def counted(table, low):
-                where, values = ["day>=?", "day<=?"], [low, last]
-                for column, value in (("device", device), ("vlan", vlan)):
-                    if value:
-                        where.append(column + "=?")
-                        values.append(value)
-                return self.db.execute(
-                    "SELECT COALESCE(SUM(json_extract(payload,'$.upload_bytes')+json_extract(payload,'$.download_bytes')),0) FROM "
-                    + table
-                    + " WHERE "
-                    + " AND ".join(where),
-                    values,
-                ).fetchone()[0]
-
-            if since < first:
-                internet, site_bytes = counted("daily", first), counted("site_daily", first)
-            else:
-                # The day websites were switched on: its daily row also holds usage
-                # from before, so only facts from that moment are compared.
-                zone = self.zone()
-                next_day = (datetime.fromisoformat(since) + timedelta(days=1)).date()
-                internet, site_bytes = (
-                    counted("daily", next_day.isoformat()),
-                    counted("site_daily", next_day.isoformat()),
-                )
-                if since_ns >= self.state("ledger_floor_ns", 0):
-                    day_end = timestamp_ns(
-                        datetime.combine(next_day, datetime.min.time(), zone).isoformat()
-                    )
-                    internet += sum(
-                        fact["upload_bytes"] + fact["download_bytes"]
-                        for fact, _ in self.ledger.range_facts_labels(since_ns, day_end)
-                        if (not device or fact["device_id"] == device)
-                        and (not vlan or fact["vlan"]["key"] == vlan)
-                    )
-                    site_bytes = counted("site_daily", since)
+            site_bytes, internet = self._labelled_coverage(
+                "site_daily", since_ns, first, last, device, vlan, deadline
+            )
             result["summary"]["coverage"] = min(1.0, site_bytes / internet) if internet else None
         result.update(sites=rows[:limit], devices=selected, truncated=len(rows) > limit)
         result["summary"].update(
             total_bytes=total if rows else None,
             sites=len(rows),
             top_site=rows[0]["site"] if rows else None,
+            internet_bytes=internet,
+        )
+        return result
+
+    def people(
+        self, start, end, *, now, person=None, device=None, vlan=None, limit=500, deadline=None
+    ):
+        """Recorded Internet bytes by the person FortiGate named, for whole days.
+
+        Only records that name a person count (see `person_name`); `coverage` is
+        their share of all recorded Internet bytes on the days since the first
+        name was recorded. A person's devices are the endpoint identities whose
+        records named them; one device can serve several people.
+        """
+        first, last = self.site_days(start, end, now, what="Person")
+        if person is not None:
+            # Names are stored normalized (see `person_name`), so a selection is too.
+            person = person_name({"user": person})
+        since_ns = self.state("people_first_ns")
+        result = {
+            "start_utc": iso(timestamp_ns(start)),
+            "end_utc": iso(timestamp_ns(end)),
+            "first_day": first,
+            "last_day": last,
+            **zone_fields(self.config, timestamp_ns(end)),
+            "since_ns": since_ns,
+            "person": person,
+            "people": [],
+            "devices": [],
+            "truncated": False,
+            "summary": {
+                "total_bytes": None,
+                "people": 0,
+                "top_person": None,
+                "devices": 0,
+                "internet_bytes": None,
+                "coverage": None,
+            },
+            "note": "Names come from the FortiGate, which learns who signed in at each address, for example from Active Directory. Only records that name a person are counted here; devices nobody signed in on, such as phones and printers, are not.",
+        }
+        if not self._has_table("person_daily"):
+            return result
+        where, params = ["day>=?", "day<=?"], [first, last]
+        for column, value in (("device", device), ("vlan", vlan)):
+            if value:
+                where.append(column + "=?")
+                params.append(value)
+        people, devices, named = {}, {}, set()
+        for row_device, row_person, payload in self.db.execute(
+            "SELECT device,person,payload FROM person_daily WHERE " + " AND ".join(where), params
+        ):
+            value = json.loads(payload)
+            named.add(row_device)
+            entry = people.setdefault(
+                row_person,
+                {
+                    "person": row_person,
+                    "upload_bytes": 0,
+                    "download_bytes": 0,
+                    "records": 0,
+                    "device_ids": set(),
+                    "last_event_ns": -1,
+                },
+            )
+            for column in ("upload_bytes", "download_bytes", "records"):
+                entry[column] += value[column]
+            entry["device_ids"].add(row_device)
+            entry["last_event_ns"] = max(entry["last_event_ns"], value["event_ns"])
+            if row_person == person:
+                target = devices.setdefault(
+                    row_device,
+                    {
+                        "device_id": row_device,
+                        "upload_bytes": 0,
+                        "download_bytes": 0,
+                        "records": 0,
+                        "vlans": {},
+                        "last_event_ns": -1,
+                    },
+                )
+                for column in ("upload_bytes", "download_bytes", "records"):
+                    target[column] += value[column]
+                target["vlans"][value["vlan"]["key"]] = value["vlan"]
+                target["last_event_ns"] = max(target["last_event_ns"], value["event_ns"])
+        # Representative identifiers from each named device's latest daily row.
+        known = {}
+        ids = sorted(named)
+        for index in range(0, len(ids), 500):
+            page = ids[index : index + 500]
+            # The newest day comes from the primary-key index alone; only that
+            # day's rows are read and decoded.
+            for day, row_device, payload in self.db.execute(
+                "SELECT d.day,d.device,d.payload FROM daily d JOIN (SELECT device,MAX(day) AS day "
+                "FROM daily WHERE day>=? AND day<=? AND device IN ("
+                + ",".join("?" * len(page))
+                + ") GROUP BY device) m ON d.day=m.day AND d.device=m.device",
+                [first, last, *page],
+            ):
+                if day >= known.get(row_device, ("",))[0]:
+                    known[row_device] = (day, json.loads(payload))
+
+        def identifiers(device_id):
+            row = known.get(device_id, ("", {}))[1]
+            return {k: row.get(k, "") for k in ("hostname", "ip", "mac", "identity_kind")}
+
+        rows = []
+        for entry in people.values():
+            entry["total_bytes"] = entry["upload_bytes"] + entry["download_bytes"]
+            found = (identifiers(d) for d in entry["device_ids"])
+            names = sorted({x["hostname"] or x["ip"] for x in found} - {""})
+            entry["devices"] = len(entry.pop("device_ids"))
+            entry["device_names"] = names[:5]
+            rows.append(entry)
+        rows.sort(key=lambda x: (-x["total_bytes"], x["person"]))
+        selected = sorted(
+            devices.values(),
+            key=lambda x: (-(x["upload_bytes"] + x["download_bytes"]), x["device_id"]),
+        )[:limit]
+        profiles = self.profiles(x["device_id"] for x in selected)
+        for target in selected:
+            target.update(identifiers(target["device_id"]))
+            target["vlans"] = list(target["vlans"].values())
+            target["total_bytes"] = target["upload_bytes"] + target["download_bytes"]
+            target["profile"] = profiles.get(target["device_id"])
+        total = sum(x["total_bytes"] for x in rows)
+        internet = None
+        if since_ns is not None:
+            since = datetime.fromtimestamp(since_ns // NS, self.zone()).date().isoformat()
+            if since <= last:
+                named_bytes, internet = self._labelled_coverage(
+                    "person_daily", since_ns, first, last, device, vlan, deadline
+                )
+                result["summary"]["coverage"] = (
+                    min(1.0, named_bytes / internet) if internet else None
+                )
+        result.update(people=rows[:limit], devices=selected, truncated=len(rows) > limit)
+        result["summary"].update(
+            total_bytes=total if rows else None,
+            people=len(rows),
+            top_person=rows[0]["person"] if rows else None,
+            devices=len(named),
             internet_bytes=internet,
         )
         return result
@@ -1376,9 +1703,7 @@ class StoreReports:
         start_local = datetime.fromtimestamp(start // NS, zone)
         end_local = datetime.fromtimestamp(end // NS, zone)
         first_full = start_local.date() + (
-            timedelta(days=1)
-            if (start_local.hour or start_local.minute or start_local.second or start % NS)
-            else timedelta()
+            timedelta() if starts_day(start, zone) else timedelta(days=1)
         )
         last_full_end = end_local.date()
         for row in self.db.execute(
@@ -1635,9 +1960,22 @@ class StoreReports:
     def history(self, device, *, months=False, vlan=None, limit=400):
         if not re.fullmatch(r"[a-f0-9]{64}", device) or not 1 <= limit <= 3650:
             raise ValueError("Invalid device history selection")
-        rows = self.db.execute(
-            "SELECT day,payload FROM daily WHERE device=? ORDER BY day DESC LIMIT 10000", (device,)
-        ).fetchall()
+        # The primary key is (day,device,vlan): looking each kept day up with the
+        # device is an index seek, where `WHERE device=?` alone walks every row.
+        oldest, newest = self.db.execute("SELECT MIN(day),MAX(day) FROM daily").fetchone()
+        rows = []
+        if oldest:
+            last = datetime.fromisoformat(newest).date()
+            span = (last - datetime.fromisoformat(oldest).date()).days + 1
+            days = [(last - timedelta(days=i)).isoformat() for i in range(min(span, 10000))]
+            for index in range(0, len(days), 500):
+                page = days[index : index + 500]
+                rows += self.db.execute(
+                    "SELECT day,payload FROM daily WHERE day IN ("
+                    + ",".join("?" * len(page))
+                    + ") AND device=?",
+                    [*page, device],
+                ).fetchall()
         values = {}
         for day, payload in rows:
             row = json.loads(payload)
@@ -1679,6 +2017,12 @@ class StoreReports:
             app_ids = self.db.execute("SELECT count(*) FROM app_catalog").fetchone()[0]
         except sqlite3.OperationalError:
             app_ids = None
+        # Listed once a session went over SESSION_EVENTS_LIMIT (see _derive_again).
+        long_sessions = {
+            key: self.state(key)
+            for key in ("long_sessions", "long_session_uncounted_records")
+            if self.state(key)
+        }
         return {
             "app_ids_seen": app_ids,
             "checkpoint_ns": self.state("checkpoint_ns"),
@@ -1693,7 +2037,30 @@ class StoreReports:
             "traffic_coverage": "UNKNOWN",
             "source_identity_bound": bool(self.config.get("expected_devid")),
             "inventory_available": bool(self.inventory.get("interfaces")),
+            **long_sessions,
         }
+
+
+class _PruneBudget:
+    """What one prune step may still do: a number of rows and, when given, seconds.
+
+    It is never spent before the first piece of work, so every step makes
+    progress however little time it is given.
+    """
+
+    def __init__(self, rows, seconds):
+        self.left, self.used, self.started = rows, 0, False
+        self.deadline = None if seconds is None else time.monotonic() + seconds
+
+    def use(self, rows):
+        self.started = True
+        self.left -= rows
+        self.used += rows
+
+    def spent(self):
+        return self.started and (
+            self.left <= 0 or (self.deadline is not None and time.monotonic() >= self.deadline)
+        )
 
 
 class Store(StoreReports):
@@ -1727,12 +2094,7 @@ class Store(StoreReports):
                     "Accounting identity/timezone contract changed; use an explicitly rebuilt database"
                 )
             with self.db:
-                self.db.execute(APP_SCHEMA)
-                self.db.execute(PROFILE_SCHEMA)
-                self.db.execute(APP_CATALOG_SCHEMA)
-                self.db.execute(SITE_SCHEMA)
-                self.db.execute(SESSION_SITE_SCHEMA)
-                for statement in APP_INDEXES + SITE_INDEXES:
+                for statement in DERIVED_SCHEMA:
                     self.db.execute(statement)
                 # Websites are counted from the moment they are switched on. While
                 # off nothing is linked or added, and existing rows simply expire.
@@ -1898,9 +2260,11 @@ class Store(StoreReports):
             "daily": {},
             "app_daily": {},
             "site_daily": {},
+            "person_daily": {},
             "device_profile": {},
             "dirty": set(),
             "first": None,
+            "people_first": None,
             "sites": {},
             "sites_before": {},
         }
@@ -1914,14 +2278,28 @@ class Store(StoreReports):
         "daily": "SELECT payload FROM daily WHERE day=? AND device=? AND vlan=?",
         "app_daily": "SELECT payload FROM app_daily WHERE day=? AND device=? AND vlan=? AND app=? AND category=?",
         "site_daily": "SELECT payload FROM site_daily WHERE day=? AND device=? AND vlan=? AND site=?",
+        "person_daily": "SELECT payload FROM person_daily WHERE day=? AND device=? AND vlan=? AND person=?",
         "device_profile": "SELECT payload FROM device_profile WHERE device=?",
     }
 
     _websites_since = None
+    # Tail-path state of the writer (see _derive_tail). Class defaults, because
+    # readers are created without __init__ and never ingest.
+    _footprints = None  # session -> footprint text, for committed batches only
+    _staged = None  # footprints of the batch being ingested
+    _data_version = None
+    _zone_seen = None
+    # How the last ingest derived its sessions; written to the service's last_batch.
+    last_derive = None
+    # The floor, steps and rows of the last prune pass this process finished.
+    last_prune = None
+    # ((start, floor), sessions) of the pass under way that kept an anchor.
+    _prune_anchored = None
     _ROW_KEYS = {
         "daily": ("day", "device", "vlan"),
         "app_daily": ("day", "device", "vlan", "app", "category"),
         "site_daily": ("day", "device", "vlan", "site"),
+        "person_daily": ("day", "device", "vlan", "person"),
     }
 
     def _row(self, table, key):
@@ -1934,6 +2312,10 @@ class Store(StoreReports):
         """
         rows = self._batch[table]
         if key not in rows:
+            # A detached batch folds facts on their own and never reads stored rows.
+            if self._batch.get("detached"):
+                rows[key] = None
+                return None
             found = self.db.execute(self._ROW_SELECT[table], key).fetchone()
             rows[key] = (
                 None
@@ -1977,6 +2359,9 @@ class Store(StoreReports):
                 )
         if batch["first"] is not None and batch["first"] != self.state("applications_first_ns"):
             self.set_state("applications_first_ns", batch["first"])
+        people_first = batch["people_first"]
+        if people_first is not None and people_first != self.state("people_first_ns"):
+            self.set_state("people_first_ns", people_first)
         for appid, entry in sorted(batch.get("catalog", {}).items()):
             self.db.execute(
                 "INSERT OR REPLACE INTO app_catalog VALUES(?,?)", (appid, json.dumps(entry))
@@ -2150,37 +2535,505 @@ class Store(StoreReports):
             value["event_ns"] = max(value["event_ns"], fact["event_ns"])
         self._put("site_daily", key, value if value["records"] > 0 else None)
 
+    def _person_rollup(self, fact, labels, sign):
+        """Day × device × VLAN × person totals, from exactly the fact's counted bytes.
+
+        The person is the one the fact's own record names, so a device used by
+        two people in a day is split by record, never guessed.
+        """
+        if fact["classification"] != "INTERNET":
+            return
+        person = person_name(labels)
+        if person is None:
+            return
+        if sign > 0:
+            self._note_people_first(fact["event_ns"])
+        key = (fact["day"], fact["device_id"], fact["vlan"]["key"], person)
+        value = self._row("person_daily", key)
+        if value is None:
+            value = {
+                "vlan": fact["vlan"],
+                "records": 0,
+                "upload_bytes": 0,
+                "download_bytes": 0,
+                "first_event_ns": fact["event_ns"],
+                "event_ns": fact["event_ns"],
+            }
+        value["upload_bytes"] += sign * fact["upload_bytes"]
+        value["download_bytes"] += sign * fact["download_bytes"]
+        value["records"] += sign
+        if sign > 0:
+            value["first_event_ns"] = min(value["first_event_ns"], fact["event_ns"])
+            value["event_ns"] = max(value["event_ns"], fact["event_ns"])
+        self._put("person_daily", key, value if value["records"] > 0 else None)
+
+    def _note_people_first(self, event_ns):
+        """The earliest record that names a person; it only ever moves earlier."""
+        first = self._batch["people_first"]
+        if first is None:
+            first = self.state("people_first_ns")
+        if first is None or event_ns < first:
+            self._batch["people_first"] = event_ns
+
     def _remember_labels(self, fact, labels):
         """Record when labelled evidence starts and each endpoint's latest profile."""
+        self._remember_first(fact["event_ns"])
+        entry = catalog_entry(labels)
+        if entry is not None:
+            self._remember_app(labels["appid"], entry)
+        self._remember_profile(fact, labels)
+
+    def _remember_first(self, event_ns):
+        """The earliest labelled record; it only ever moves earlier."""
         batch = self._batch
         first = (
             batch["first"] if batch["first"] is not None else self.state("applications_first_ns")
         )
-        if first is None or fact["event_ns"] < first:
-            first = fact["event_ns"]
+        if first is None or event_ns < first:
+            first = event_ns
         batch["first"] = first
-        appid = labels.get("appid", "")
-        if appid.isdigit() and appid != "0" and labels.get("app"):
-            entry = {
-                "app": labels["app"],
-                "category": labels.get("appcat", ""),
-                "risk": labels.get("apprisk", ""),
-            }
-            known = getattr(self, "_catalog_seen", None)
-            if known is None:
-                known = self._catalog_seen = {}
-            pending = batch.setdefault("catalog", {})
-            if pending.get(appid, known.get(appid)) != entry:
-                # Remembered as written only after the batch commits (see ingest).
-                pending[appid] = entry
+
+    def _remember_app(self, appid, entry):
+        """Queue an application's name for the catalog when it differs from the known one."""
+        known = getattr(self, "_catalog_seen", None)
+        if known is None:
+            known = self._catalog_seen = {}
+        pending = self._batch.setdefault("catalog", {})
+        if pending.get(appid, known.get(appid)) != entry:
+            # Remembered as written only after the batch commits (see ingest).
+            pending[appid] = entry
+
+    def _remember_profile(self, fact, labels):
+        """Keep the endpoint's latest detection labels and the person it last named."""
         profile = {name: labels[key] for key, name in PROFILE_LABELS.items() if labels.get(key)}
-        if not profile:
+        # Only a device known by its MAC address keeps the person beside it. Other
+        # identities last one session or one record, so a profile for each of them
+        # would grow with every named session; profiles are never pruned.
+        person = person_name(labels) if fact.get("identity_kind") == "MAC" else None
+        if not profile and person is None:
             return
         key = (fact["device_id"],)
-        old = self._row("device_profile", key)
-        if old and old["event_ns"] > fact["event_ns"]:
+        old = self._row("device_profile", key) or {}
+        value = dict(old)
+        if profile and old.get("event_ns", -1) <= fact["event_ns"]:
+            # The latest detection labels replace the previous ones together.
+            value = {k: v for k, v in old.items() if k in ("person", "person_ns")}
+            value.update(profile, event_ns=fact["event_ns"])
+        if person is not None and old.get("person_ns", -1) <= fact["event_ns"]:
+            # The last person a record named on this device; records that name
+            # nobody leave it, since most records of a signed-in device do.
+            value.update(person=person, person_ns=fact["event_ns"])
+        if value != old:
+            self._put("device_profile", key, value)
+
+    def _derive_again(self, session, added):
+        """Take a session's facts back out and derive them again from its events.
+
+        A session with more than SESSION_EVENTS_LIMIT retained events keeps the
+        facts of its older events as counted. Only the newest events are derived
+        again, from a baseline anchor made of the last older event, as pruning
+        does, so one long session never stops ingestion. Their facts are
+        flagged; a new record older than the cut is kept but not counted.
+
+        A session derived here in full, without a cut, leaves a footprint for
+        the tail path once it has TAIL_MIN_EVENTS events (see _derive_tail).
+        """
+        if self._footprints:
+            self._footprints.pop(session, None)
+        self._count("full")
+        cut = self.ledger.stamp_before_newest(session, SESSION_EVENTS_LIMIT)
+        rows = self.ledger.session_events(session, limit=SESSION_EVENTS_LIMIT + 1, after=cut)
+        events, anchor = rows, None
+        if cut is not None:
+            same_stamp = self.ledger.latest_session_events_before(session, cut + 1)
+            uid, event = max(same_stamp, key=lambda row: event_order(row[1]))
+            fact = self.ledger.event_fact(uid)
+            seed = fact["generation_seed"] if fact else event.get("generation_seed", uid)
+            anchor = {**event, "anchor": True, "generation_seed": seed}
+            events = [anchor, *rows]
+            if self.ledger.stamp_before_newest(session, SESSION_EVENTS_LIMIT + len(added)) is None:
+                # Over the limit only since this batch: count the session once.
+                self.set_state("long_sessions", self.state("long_sessions", 0) + 1)
+            late = sum(stamp <= cut for stamp in added)
+            if late:
+                total = self.state("long_session_uncounted_records", 0) + late
+                self.set_state("long_session_uncounted_records", total)
+        labels = {row["uid"]: row.get("meta") or {} for row in rows}
+        site_now = self._session_site(session) if self._websites_since is not None else None
+        site_before = self._batch["sites_before"].get(session, site_now)
+        for old in self.ledger.session_facts(session, after=cut):
+            self._rollup(old, -1)
+            self._app_rollup(old, labels.get(old["uid"], {}), -1)
+            self._site_rollup(old, site_before, -1)
+            self._person_rollup(old, labels.get(old["uid"], {}), -1)
+        self.ledger.delete_session_facts(session, after=cut)
+        fold = {}
+        facts = derive_session(events, self.inventory, self.config, end=fold)
+        for fact in facts:
+            if anchor is not None:
+                if fact["uid"] == anchor["uid"]:
+                    continue
+                fact["flags"] = sorted({*fact["flags"], LONG_SESSION_FLAG})
+            self.ledger.insert_fact(fact, session)
+            self._rollup(fact, 1)
+            self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
+            self._site_rollup(fact, site_now, 1)
+            self._person_rollup(fact, labels.get(fact["uid"], {}), 1)
+        if (
+            cut is None
+            and TAIL_MIN_EVENTS is not None
+            and self._staged is not None
+            and len(rows) >= TAIL_MIN_EVENTS
+            and all(row.get("network_evidence") for row in rows)
+        ):
+            # Only from every retained event and no cut, so the footprint's
+            # event count is exact and its facts are all the session's facts.
+            footprint = self._footprint(None, facts, labels, site_now, fold)
+            if footprint is not None:
+                self._staged[session] = footprint
+                self._count("footprints_built")
+
+    # The tail path.
+    #
+    # Deriving a session in full takes its stored facts back out of the summary
+    # rows, deletes them, derives every event again and adds the facts back. For
+    # a long-lived connection that logs every few minutes, that repeats work
+    # growing with its age on every batch. When every new event of a session
+    # sorts after all its retained ones, the old facts come out of the
+    # derivation unchanged (derive_session is a left fold over events in time
+    # order), so only the new events need deriving. What taking the old facts
+    # out and adding them back does to the summary rows is computed in closed
+    # form from the session's footprint: the summary rows its facts alone would
+    # make ("shadow rows") and the few label side effects that can fire again.
+    # The result is the same stored rows, facts and state as the full path,
+    # except that old facts keep their row ids. Whenever a condition for that
+    # does not hold, the session is derived in full, which also rebuilds its
+    # footprint. Footprints live only in memory and only for committed batches.
+
+    def _count(self, name, reason=None):
+        counts = self.last_derive
+        if counts is None:
             return
-        self._put("device_profile", key, {**profile, "event_ns": fact["event_ns"]})
+        if reason is None:
+            counts[name] += 1
+        else:
+            counts[name][reason] = counts[name].get(reason, 0) + 1
+
+    def _check_footprints(self):
+        """Forget every footprint when another connection changed the database."""
+        version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._data_version:
+            if self._footprints:
+                self._footprints.clear()
+            self._data_version = version
+
+    def _scratch_rollups(self, seed, facts, labels, site):
+        """The summary rows `facts` alone make, folded onto the rows in `seed`.
+
+        The facts are counted by the same rollup steps as a real batch, in a
+        detached batch that reads no stored row and no state, so the result is
+        exactly what the session's facts would build on their own.
+        """
+        saved = self._batch
+        batch = {table: {} for table in (*SHADOW_TABLES, "device_profile")}
+        batch.update(
+            dirty=set(),
+            first=-1,
+            people_first=-1,
+            sites={},
+            sites_before={},
+            catalog={},
+            detached=True,
+        )
+        for table, key, value in seed:
+            batch[table][key] = value
+        self._batch = batch
+        try:
+            for fact in facts:
+                own = labels.get(fact["uid"], {})
+                self._rollup(fact, 1)
+                self._app_rollup(fact, own, 1)
+                self._site_rollup(fact, site, 1)
+                self._person_rollup(fact, own, 1)
+        finally:
+            self._batch = saved
+        return [
+            (table, key, value)
+            for table in SHADOW_TABLES
+            for key, value in batch[table].items()
+            if value is not None
+        ]
+
+    def _footprint(self, base, facts, labels, site, fold):
+        """A session's footprint, as compact JSON text, or None when too large.
+
+        `base` is the parsed footprint the facts extend, or None for a session
+        derived in full. Shadow rows are folded only from derived facts: their
+        key order, which a row created from a fact copies, is part of the
+        stored text, and decoded facts order their keys differently.
+        """
+        if base is None:
+            base = {
+                "events": 0,
+                "last_stamp": None,
+                "rows": [],
+                "ties": {},
+                "catalog": {},
+                "labelled": None,
+                "named": None,
+                "profile": {},
+                "person": {},
+            }
+        seed = [(table, tuple(key), value) for table, key, value in base["rows"]]
+        latest = {json.dumps(list(key)): v["event_ns"] for t, key, v in seed if t == "app_daily"}
+        rows = self._scratch_rollups(seed, facts, labels, site)
+        ties, catalog = base["ties"], base["catalog"]
+        labelled, named = base["labelled"], base["named"]
+        groups = {"profile": base["profile"], "person": base["person"]}
+        for index, fact in enumerate(facts, base["events"]):
+            if fact["classification"] != "INTERNET":
+                continue
+            own, stamp, device = labels.get(fact["uid"], {}), fact["event_ns"], fact["device_id"]
+            # An application row takes the risk of its newest facts, last one first.
+            name = json.dumps(
+                [
+                    fact["day"],
+                    device,
+                    fact["vlan"]["key"],
+                    own.get("app", ""),
+                    own.get("appcat", ""),
+                ]
+            )
+            if name not in latest or stamp > latest[name]:
+                latest[name] = stamp
+                ties[name] = [own["apprisk"]] if "apprisk" in own else []
+            elif stamp == latest[name] and "apprisk" in own:
+                ties[name] = [own["apprisk"]]
+            person = person_name(own)
+            if person is not None:
+                named = stamp if named is None else min(named, stamp)
+            if not own:
+                continue
+            labelled = stamp if labelled is None else min(labelled, stamp)
+            entry = catalog_entry(own)
+            if entry is not None:
+                runs = catalog.setdefault(own["appid"], [])
+                if not runs or runs[-1] != entry:
+                    runs.append(entry)
+                    # Replaying runs leaves the same pending entry as replaying
+                    # the last two: the last differs from the one before it.
+                    del runs[:-2]
+            stub = [
+                index,
+                {"device_id": device, "identity_kind": fact["identity_kind"], "event_ns": stamp},
+                {key: own[key] for key in STUB_LABELS if key in own},
+            ]
+            for group, fires in (
+                ("profile", any(own.get(key) for key in PROFILE_LABELS)),
+                ("person", person is not None and fact["identity_kind"] == "MAC"),
+            ):
+                held = groups[group].get(device)
+                if not fires:
+                    continue
+                if held is None or stamp > held[0]:
+                    groups[group][device] = [stamp, [stub]]
+                elif stamp == held[0]:
+                    held[1].append(stub)
+        stubs = sum(len(held[1]) for group in groups.values() for held in group.values())
+        if (
+            len(rows) > FOOTPRINT_MAX_ROWS
+            or sum(len(runs) for runs in catalog.values()) > FOOTPRINT_MAX_RUNS
+            or stubs > FOOTPRINT_MAX_RUNS
+        ):
+            return None
+        stamps = [fact["event_ns"] for fact in facts]
+        if base["last_stamp"] is not None:
+            stamps.append(base["last_stamp"])
+        return json.dumps(
+            {
+                "v": 1,
+                "events": base["events"] + len(facts),
+                "last_stamp": max(stamps),
+                "fold": fold,
+                "site": site,
+                "since": self._websites_since,
+                "rows": [[table, list(key), value] for table, key, value in rows],
+                "ties": ties,
+                "catalog": catalog,
+                "labelled": labelled,
+                "named": named,
+                "profile": groups["profile"],
+                "person": groups["person"],
+            },
+            separators=(",", ":"),
+        )
+
+    def _counted_rows_consistent(self, footprint, shadows):
+        """True when the closed form equals taking the facts out and adding them back.
+
+        Each summary row must have the fields the full path reads and still hold
+        at least the session's records. A row shared with other sessions must
+        keep every flag count the session adds, and an application row must not
+        be older than the session's newest fact in it. Each device profile must
+        already be at least as new as the session's labels. Rows are read as this
+        batch sees them; nothing is written.
+        """
+        for table, key, shadow in shadows:
+            row = self._row(table, key)
+            if table == "quality":
+                if not isinstance(row, list) or len(row) != 3 or row[0] < shadow[0]:
+                    return False
+                continue
+            if (
+                not isinstance(row, dict)
+                or any(column not in row for column in ROW_KEYS[table])
+                or (table == "daily" and not isinstance(row["flag_counts"], dict))
+                or row["records"] < shadow["records"]
+            ):
+                return False
+            if row["records"] == shadow["records"]:
+                continue
+            if table == "daily" and any(
+                row["flag_counts"].get(flag, 0) < count
+                for flag, count in shadow["flag_counts"].items()
+            ):
+                return False
+            if table == "app_daily" and row["event_ns"] < shadow["event_ns"]:
+                return False
+        for group, field in (("profile", "event_ns"), ("person", "person_ns")):
+            for device, (stamp, _) in footprint[group].items():
+                if (self._row("device_profile", (device,)) or {}).get(field, -1) < stamp:
+                    return False
+        return True
+
+    def _replay_counted(self, footprint, shadows):
+        """Apply what taking the session's counted facts out and back in does.
+
+        Taking a row's `k` facts out and adding them back in event order leaves
+        its counts and bytes as they are. A row holding only those facts is
+        deleted and built again, which is exactly the shadow row. Otherwise the
+        earliest times take the minimum, a flag count reaching zero moves to the
+        end, the newest facts' identifiers are copied again, and an application
+        row takes the risk of its newest facts. The label side effects are the
+        ones a fact at the latest stamp, or the earliest, can still cause.
+        """
+        for table, key, shadow in shadows:
+            row = self._row(table, key)
+            if table == "quality":
+                value = (
+                    shadow
+                    if row[0] == shadow[0]
+                    else [row[0], min(row[1], shadow[1]), max(row[2], shadow[2])]
+                )
+                # Written even when unchanged, as the full path does: a REPLACE gives
+                # the row a new rowid, and so its place in an unordered scan.
+                self._put(table, key, value)
+                continue
+            if row["records"] == shadow["records"]:
+                value = shadow
+            else:
+                value = json.loads(json.dumps(row))
+                if table == "daily":
+                    counts = {
+                        flag: count - shadow["flag_counts"].get(flag, 0)
+                        for flag, count in row["flag_counts"].items()
+                    }
+                    counts = {flag: count for flag, count in counts.items() if count}
+                    for flag, count in shadow["flag_counts"].items():
+                        counts[flag] = counts.get(flag, 0) + count
+                    value["flag_counts"] = counts
+                    value["first_event_ns"] = min(
+                        row.get("first_event_ns", shadow["first_event_ns"]),
+                        shadow["first_event_ns"],
+                    )
+                    if shadow["event_ns"] >= row["event_ns"]:
+                        for column in DAILY_REPRESENTATIVE:
+                            value[column] = shadow[column]
+                elif table == "app_daily":
+                    if "first_event_ns" in value:
+                        value["first_event_ns"] = min(
+                            value["first_event_ns"], shadow["first_event_ns"]
+                        )
+                    if shadow["event_ns"] == row["event_ns"]:
+                        for column in APP_REPRESENTATIVE:
+                            value[column] = shadow[column]
+                        tie = footprint["ties"].get(json.dumps(list(key)), [])
+                        if tie:
+                            value["risk"] = tie[0]
+                else:
+                    value["first_event_ns"] = min(value["first_event_ns"], shadow["first_event_ns"])
+                    value["event_ns"] = max(value["event_ns"], shadow["event_ns"])
+            self._put(table, key, value)
+        for appid, runs in footprint["catalog"].items():
+            for entry in runs:
+                self._remember_app(appid, entry)
+        if footprint["labelled"] is not None:
+            self._remember_first(footprint["labelled"])
+        stubs = {}
+        for group in ("profile", "person"):
+            for _, held in footprint[group].values():
+                for index, fact, own in held:
+                    stubs[index] = (fact, own)
+        for index in sorted(stubs):
+            self._remember_profile(*stubs[index])
+        if footprint["named"] is not None:
+            self._note_people_first(footprint["named"])
+
+    def _derive_tail(self, session, added):
+        """Derive only the session's new events from its footprint; False if it cannot.
+
+        False leaves everything as it was, and the caller derives the session
+        in full. The footprint is used up either way: a session derived here
+        stages an extended one, which becomes current when the batch commits.
+        """
+        if TAIL_MIN_EVENTS is None or self._staged is None:
+            return False
+        text = self._footprints.pop(session, None) if self._footprints else None
+        if text is None:
+            self._count("fallback", "no_footprint")
+            return False
+        footprint = json.loads(text)
+        if session in self._batch["sites_before"]:
+            self._count("fallback", "site_link")
+            return False
+        if not added or min(added) <= footprint["last_stamp"]:
+            self._count("fallback", "not_append")
+            return False
+        if footprint["events"] + len(added) > SESSION_EVENTS_LIMIT:
+            self._count("fallback", "limit")
+            return False
+        site = self._session_site(session) if self._websites_since is not None else None
+        if site != footprint["site"] or self._websites_since != footprint["since"]:
+            self._count("fallback", "site_link")
+            return False
+        rows = self.ledger.session_events(
+            session, limit=len(added) + 1, after=footprint["last_stamp"]
+        )
+        if sorted(row["event_ns"] for row in rows) != sorted(added) or not all(
+            row.get("network_evidence") for row in rows
+        ):
+            self._count("fallback", "readback")
+            return False
+        shadows = [(table, tuple(key), value) for table, key, value in footprint["rows"]]
+        if not self._counted_rows_consistent(footprint, shadows):
+            self._count("fallback", "precheck")
+            return False
+        self._replay_counted(footprint, shadows)
+        labels = {row["uid"]: row.get("meta") or {} for row in rows}
+        fold = {}
+        facts = derive_session(rows, self.inventory, self.config, start=footprint["fold"], end=fold)
+        for fact in facts:
+            self.ledger.insert_fact(fact, session)
+            self._rollup(fact, 1)
+            self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
+            self._site_rollup(fact, site, 1)
+            self._person_rollup(fact, labels.get(fact["uid"], {}), 1)
+        # A fresh parse: the batch may now hold the shadow rows used above.
+        extended = self._footprint(json.loads(text), facts, labels, site, fold)
+        if extended is not None:
+            self._staged[session] = extended
+        self._count("tail")
+        return True
 
     def ingest(self, records, *, checkpoint=None):
         if len(records) > 30000:
@@ -2193,9 +3046,72 @@ class Store(StoreReports):
                 )
             except (ValueError, TypeError, KeyError):
                 rejected.append(digest([self.config.get("source_id"), record]))
+        added = defaultdict(list)  # times of the events this batch adds, per session
+        counts = {}
+        # New records from the configured FortiGate and VDOM, and from any other.
+        scope = {
+            "in_scope_records": 0,
+            "unscoped_records": 0,
+            "last_in_scope_ns": None,
+            "last_unscoped": None,
+        }
+        if self._footprints is None:
+            self._footprints = OrderedDict()
+        self._staged = {}
+        self.last_derive = {
+            "tail": 0,
+            "full": 0,
+            "fallback": {},
+            "footprints_built": 0,
+            "footprints_held": 0,
+            "footprint_bytes": 0,
+        }
+        try:
+            self._ingest(normalized, rejected, checkpoint, scope, added, counts)
+        except BaseException:
+            # A failed batch rolls back; footprints may describe what it wrote,
+            # and a FortiGate offset it recorded is rolled back with it.
+            self._footprints.clear()
+            self._staged = None
+            self._zone_seen = None
+            try:
+                self._load_zone()
+            except Exception:
+                pass  # The batch's own failure is the one to report.
+            raise
+        # Committed: the footprints this batch made describe the stored rows now.
+        for session, footprint in self._staged.items():
+            self._footprints[session] = footprint
+            self._footprints.move_to_end(session)
+        held = self._footprints
+        size = sum(map(len, held.values()))
+        while held and (len(held) > FOOTPRINT_LIMIT or size > FOOTPRINT_BYTES):
+            size -= len(held.popitem(last=False)[1])
+        self._staged = None
+        self.last_derive["footprints_held"] = len(held)
+        self.last_derive["footprint_bytes"] = size
+        # Committed: application names written by this batch need no rewrite.
+        if getattr(self, "_catalog_pending", None):
+            self._catalog_seen.update(self._catalog_pending)
+            self._catalog_pending = {}
+        return {
+            "new_events": counts["inserted"],
+            "new_replay_candidates": counts["repeated"],
+            "rejected_input_records": len(rejected),
+            "affected_sessions": counts["affected"] + counts["singletons"],
+            **scope,
+        }
+
+    def _ingest(self, normalized, rejected, checkpoint, scope, added, counts):
+        """One batch's transaction; `scope` and `counts` receive its results."""
         affected, inserted, repeated, singletons = set(), 0, 0, 0
         with self.db, self.ledger.write_unit(), self._rollup_batch():
             self._follow_fortigate_clock(normalized)
+            zone = self.state("zone_timeline")
+            if zone != self._zone_seen:
+                # Facts' days follow the zone; footprints made before the change do not.
+                self._footprints.clear()
+                self._zone_seen = zone
             maximum = self.delivery_max()
             self._websites_since = (
                 self.state("websites_since_ns") if self.websites_enabled else None
@@ -2218,6 +3134,7 @@ class Store(StoreReports):
                         if maximum is not None
                         else event["record_ns"]
                     )
+                    note_scope(scope, event, self.config)
                 if event["event_ns"] < self.state("ledger_floor_ns", 0):
                     if new_delivery:
                         self.set_state("late_rejections", self.state("late_rejections", 0) + 1)
@@ -2285,96 +3202,352 @@ class Store(StoreReports):
                 repeated += bool(new_delivery and not new_event)
                 if new_event:
                     affected.add(event["session"])
+                    added[event["session"]].append(event["event_ns"])
+            # A session to derive was added by a write of this batch, so the batch
+            # holds the write lock: no other connection can commit until it ends.
+            self._check_footprints()
             # Sorted: a set's order varies between processes, and the first fact of a
             # daily row supplies its representative identifiers.
             for session in sorted(affected):
-                rows = self.ledger.session_events(session, limit=10001)
-                if len(rows) > 10000:
-                    raise ValueError(
-                        "Session exceeds safe recomputation size; checkpoint not advanced"
-                    )
-                labels = {row["uid"]: row.get("meta") or {} for row in rows}
-                site_now = self._session_site(session) if self._websites_since is not None else None
-                site_before = self._batch["sites_before"].get(session, site_now)
-                for old in self.ledger.session_facts(session):
-                    self._rollup(old, -1)
-                    self._app_rollup(old, labels.get(old["uid"], {}), -1)
-                    self._site_rollup(old, site_before, -1)
-                self.ledger.delete_session_facts(session)
-                for fact in derive_session(rows, self.inventory, self.config):
-                    self.ledger.insert_fact(fact, session)
-                    self._rollup(fact, 1)
-                    self._app_rollup(fact, labels.get(fact["uid"], {}), 1)
-                    self._site_rollup(fact, site_now, 1)
+                new = added.get(session, ())
+                if not self._derive_tail(session, new):
+                    self._derive_again(session, new)
             self._flush_rollups()
             self.set_state("replay_candidates", self.state("replay_candidates", 0) + repeated)
             self.set_state("delivery_max_ns", maximum)
             if checkpoint is not None:
                 self.set_state("checkpoint_ns", checkpoint)
-        # Committed: application names written by this batch need no rewrite.
-        if getattr(self, "_catalog_pending", None):
-            self._catalog_seen.update(self._catalog_pending)
-            self._catalog_pending = {}
-        return {
-            "new_events": inserted,
-            "new_replay_candidates": repeated,
-            "rejected_input_records": len(rejected),
-            "affected_sessions": len(affected) + singletons,
-        }
+        counts.update(
+            inserted=inserted, repeated=repeated, affected=len(affected), singletons=singletons
+        )
 
     def prune(self, now, ledger_days=3, summary_days=400):
+        """Remove what is older than the retention at `now`, in as many steps as it takes.
+
+        A pass left unfinished, by a restart or by the service between its
+        steps, completes first. The database is then as one prune of
+        everything in a single transaction would leave it.
+        """
+        while self.state("prune_pass") is not None:
+            self.prune_step(now, ledger_days, summary_days)
+        while not self.prune_step(now, ledger_days, summary_days):
+            pass
+
+    def prune_step(self, now, ledger_days=3, summary_days=400, *, rows=None, seconds=None):
+        """Run one step of a prune pass in its own transaction; True when no pass is left.
+
+        A pass removes what left the retention at the `now` it started with:
+        ledger records older than its floor, `now` minus `ledger_days`, and
+        summary rows older than `summary_days`. Its first step raises
+        ledger_floor_ns to the floor, so from then on reports refuse ranges
+        before it and late records before it are not ingested, as after a whole
+        prune. Each step deletes about `rows` rows (PRUNE_STEP_ROWS), or what
+        it can in `seconds`, and stores where it stopped with them, so a pass
+        an interrupted process left continues where it stopped. While a pass is
+        under way, a call continues it whatever its arguments.
+        """
         if not 1 <= ledger_days <= 365 or not ledger_days <= summary_days <= 3650:
             raise ValueError(
                 "Ledger retention must cover at least one day; summary retention must cover the ledger"
             )
-        floor = timestamp_ns(now) - ledger_days * 86400 * NS
-        with self.db, self.ledger.write_unit():
-            sessions = self.ledger.sessions_before(floor)
-            for session in sessions:
-                same_stamp = self.ledger.latest_session_events_before(session, floor)
-                last = max(same_stamp, key=lambda row: event_order(row[1]))
-                event = last[1]
-                # Keep one baseline for an open session, without contributing its
-                # bytes to a retained daily summary a second time.
-                keep = event["fields"].get("logid") == "0000000020"
-                self.ledger.delete_events_before(session, floor, last[0] if keep else "")
-                if keep and not event.get("anchor"):
-                    fact = self.ledger.event_fact(last[0])
-                    event.update(
-                        anchor=True,
-                        generation_seed=fact["generation_seed"]
-                        if fact
-                        else event.get("generation_seed", event["uid"]),
-                    )
-                    self.ledger.update_event(event)
-            self.ledger.delete_facts_before(floor)
-            self.ledger.delete_deliveries_before(floor)
-            if self.ledger.supports_skipped:
-                self.ledger.delete_skipped_before(floor)
-            maximum = self.delivery_max()
-            if maximum is not None and maximum < floor:
-                self.set_state("delivery_max_ns", None)
-            cutoff = (
-                datetime.fromtimestamp(
-                    (timestamp_ns(now) - summary_days * 86400 * NS) // NS, self.zone()
+        limit = PRUNE_STEP_ROWS if rows is None else rows
+        if limit < 1 or (seconds is not None and seconds <= 0):
+            raise ValueError("A prune step must be allowed some work")
+        budget = _PruneBudget(limit, seconds)
+        try:
+            with self.db, self.ledger.write_unit():
+                work = self.state("prune_pass")
+                if work is None:
+                    work = self._start_prune(now, ledger_days, summary_days)
+                if self.ledger.prune_in_steps:
+                    finished = self._prune_phases(work, budget)
+                else:
+                    self._prune_at_once(work, budget)
+                    finished = True
+                work["steps"] += 1
+                work["rows"] += budget.used
+                if not finished:
+                    self.set_state("prune_pass", work)
+                    return False
+                self.db.execute("DELETE FROM state WHERE key='prune_pass'")
+        except BaseException:
+            # Rolled back: the sessions it anchored are not pruned after all.
+            self._prune_anchored = None
+            raise
+        self._prune_anchored = None
+        self.last_prune = {key: work[key] for key in ("floor", "steps", "rows")}
+        return True
+
+    def _start_prune(self, now, ledger_days, summary_days):
+        """A new prune pass, after raising the ledger floor to where it prunes."""
+        stamp = timestamp_ns(now)
+        floor = stamp - ledger_days * 86400 * NS
+        start = self.state("ledger_floor_ns", 0) or 0
+        zone = self.zone()
+
+        def day(ns):
+            return datetime.fromtimestamp(ns // NS, zone).date().isoformat()
+
+        self.set_state("ledger_floor_ns", max(floor, start))
+        return {
+            "floor": floor,
+            # Where earlier passes stopped: every record before it is an anchor
+            # one of them kept, since records before the floor are not ingested.
+            "start": start,
+            "summary_cutoff": day(stamp - summary_days * 86400 * NS),
+            "site_cutoff": day(stamp - min(SITE_DAYS, summary_days) * 86400 * NS),
+            "phase": PRUNE_PHASES[0],
+            "after": [start, 0],
+            "steps": 0,
+            "rows": 0,
+        }
+
+    def _prune_phases(self, work, budget):
+        """Continue the pass from its phase until the budget is spent; True when done.
+
+        Sessions come first: links and anchors are judged by the records
+        sessions keep. Each phase stores its position in `work["after"]`.
+        """
+        steps = {
+            "sessions": self._prune_sessions,
+            "links": self._prune_links,
+            "anchors": self._prune_anchors,
+            "deliveries": self._prune_deliveries,
+            "skipped": self._prune_skipped,
+            "summary": self._prune_summary,
+        }
+        while True:
+            phase = work["phase"]
+            if budget.spent():
+                return False
+            if not steps[phase](work, budget):
+                return False
+            if phase == "summary":
+                return True
+            work["phase"] = PRUNE_PHASES[PRUNE_PHASES.index(phase) + 1]
+            work["after"] = [work["start"], 0] if work["phase"] == "links" else [-(2**63), 0]
+
+    def _prune_session(self, session, floor, unlink=True):
+        """Prune one session's records before `floor`.
+
+        The last of them stays as a baseline anchor while the session is open,
+        and no fact of a record before the floor remains. A session left without
+        records loses its website link, unless `unlink` is false because the
+        caller deletes such links afterwards. The session's footprint is dropped
+        when anything changed. Returns the rows deleted plus one, and whether
+        the session kept an anchor.
+        """
+        same_stamp = self.ledger.latest_session_events_before(session, floor)
+        if not same_stamp:
+            return 1, False
+        uid, event = max(same_stamp, key=lambda row: event_order(row[1]))
+        # Keep one baseline for an open session, without contributing its
+        # bytes to a retained daily summary a second time.
+        keep = event["fields"].get("logid") == "0000000020"
+        deleted = self.ledger.delete_events_before(session, floor, uid if keep else "")
+        changed = deleted > 0
+        if keep:
+            if not event.get("anchor"):
+                fact = self.ledger.event_fact(uid)
+                event.update(
+                    anchor=True,
+                    generation_seed=fact["generation_seed"]
+                    if fact
+                    else event.get("generation_seed", event["uid"]),
                 )
-                .date()
-                .isoformat()
+                self.ledger.update_event(event)
+                changed = True
+            # Deriving the session in full again gives its anchor a fact.
+            changed = self.ledger.delete_session_facts_before(session, floor) > 0 or changed
+        elif unlink and not self.ledger.has_session_events(session):
+            # A link stays as long as its session keeps any record. A link
+            # dropped earlier let a later record link the session again and
+            # count its bytes twice. The session is the table's key: one row,
+            # deleted without the session-key function.
+            self.db.execute(
+                "DELETE FROM session_site WHERE session=? AND event_ns<?", (session, floor)
             )
-            self.db.execute("DELETE FROM daily WHERE day<?", (cutoff,))
-            self.db.execute("DELETE FROM app_daily WHERE day<?", (cutoff,))
-            # Website rows are kept for at most SITE_DAYS; session links only as
-            # long as the raw records they can still be joined to.
-            site_cutoff = (
-                datetime.fromtimestamp(
-                    (timestamp_ns(now) - min(SITE_DAYS, summary_days) * 86400 * NS) // NS,
-                    self.zone(),
+        if changed and self._footprints:
+            # Its next batch derives it in full again. Safe on rollback too.
+            self._footprints.pop(session, None)
+        return deleted + 1, keep
+
+    def _prune_sessions(self, work, budget):
+        """Prune each session with a record in [start, floor), in the order of the first.
+
+        A session is pruned whole the first time the scan meets it. The scan
+        meets the anchor it kept again later; by then a batch between steps
+        may have derived the session in full again, which gives the anchor a
+        fact. That fact is left for the next pass, as a batch after a whole
+        prune leaves it, so the session's footprint is not dropped twice.
+        """
+        floor, seen = work["floor"], set()
+        mark = (work["start"], floor)
+        if self._prune_anchored is None or self._prune_anchored[0] != mark:
+            # In memory: after a restart the anchor is pruned once more, unchanged
+            # but for such a fact, while every footprint is gone anyway.
+            self._prune_anchored = (mark, set())
+        anchored = self._prune_anchored[1]
+        while not budget.spent():
+            page = self.ledger.events_to_prune(work["after"], floor, PRUNE_PAGE)
+            if not page:
+                return True
+            for stamp, ident, session in page:
+                if session not in seen and session not in anchored:
+                    seen.add(session)
+                    rows, kept = self._prune_session(session, floor)
+                    budget.use(rows)
+                    if kept:
+                        anchored.add(session)
+                work["after"] = [stamp, ident]
+                if budget.spent():
+                    return False
+        return False
+
+    def _prune_links(self, work, budget):
+        """Delete the links in [start, floor) whose session keeps no record.
+
+        A session the pass emptied lost its link with its records; older links
+        of sessions without records went in earlier passes. These are the rest,
+        such as the link of an unsupported record, which keeps no event.
+        """
+        stale = "NOT " + self.ledger.has_events_sql("session_site.session")
+        while not budget.spent():
+            low, after = work["after"]
+            page = self.db.execute(
+                "SELECT event_ns,rowid," + stale + " FROM session_site"
+                " WHERE event_ns>=? AND event_ns<? AND (event_ns>? OR rowid>?)"
+                " ORDER BY event_ns,rowid LIMIT ?",
+                (low, work["floor"], low, after, SITE_LINK_PAGE),
+            ).fetchall()
+            if not page:
+                return True
+            gone = [row[1] for row in page if row[2]]
+            if gone:
+                self.db.execute(
+                    "DELETE FROM session_site WHERE rowid IN (" + ",".join("?" * len(gone)) + ")",
+                    gone,
                 )
-                .date()
-                .isoformat()
-            )
-            self.db.execute("DELETE FROM site_daily WHERE day<?", (site_cutoff,))
-            self.db.execute("DELETE FROM session_site WHERE event_ns<?", (floor,))
-            self.db.execute("DELETE FROM quality WHERE day<?", (cutoff,))
-            self.set_state("ledger_floor_ns", max(floor, self.state("ledger_floor_ns", 0)))
-            self.set_state("summary_floor_day", cutoff)
+            work["after"] = [page[-1][0], page[-1][1]]
+            budget.use(len(page))
+        return False
+
+    def _prune_anchors(self, work, budget):
+        """Delete the facts of the anchors earlier passes kept.
+
+        Deriving a session in full gives its anchor a fact, which pruning
+        removes. The session's footprint goes too: the full path would insert
+        that fact again. Anchors this pass kept lost their facts with the
+        session's other records.
+        """
+        end = min(work["start"], work["floor"])
+        while not budget.spent():
+            page = self.ledger.prune_anchor_facts(work["after"], end, PRUNE_PAGE)
+            if not page:
+                return True
+            for _, _, session in page:
+                if session is not None and self._footprints:
+                    self._footprints.pop(session, None)
+            work["after"] = [page[-1][0], page[-1][1]]
+            budget.use(len(page))
+        return False
+
+    def _prune_deliveries(self, work, budget):
+        while not budget.spent():
+            count = self.ledger.delete_deliveries_page(work["floor"], PRUNE_PAGE)
+            budget.use(count)
+            if count < PRUNE_PAGE:
+                return True
+        return False
+
+    def _prune_skipped(self, work, budget):
+        if not self.ledger.supports_skipped:
+            return True
+        while not budget.spent():
+            count = self.ledger.delete_skipped_page(work["floor"], PRUNE_PAGE)
+            budget.use(count)
+            if count < PRUNE_PAGE:
+                return True
+        return False
+
+    def _prune_summary(self, work, budget):
+        """Summary rows past their retention, then the state that marks it: the last phase.
+
+        Rows go a page at a time, table by table (SUMMARY_TABLES, the table's
+        index in `work["after"][1]`): lowering the summary retention can expire
+        months of rows at once, and a website day is large on a busy site.
+        """
+        floor, cutoff = work["floor"], work["summary_cutoff"]
+        index = work["after"][1]
+        while index < len(SUMMARY_TABLES):
+            table = SUMMARY_TABLES[index]
+            # Website rows are kept for at most SITE_DAYS.
+            day = work["site_cutoff"] if table == "site_daily" else cutoff
+            while True:
+                if budget.spent():
+                    work["after"] = [work["after"][0], index]
+                    return False
+                count = self.db.execute(
+                    "DELETE FROM " + table + " WHERE rowid IN"
+                    " (SELECT rowid FROM " + table + " WHERE day<? LIMIT ?)",
+                    (day, PRUNE_PAGE),
+                ).rowcount
+                budget.use(count)
+                if count < PRUNE_PAGE:
+                    break
+            index += 1
+        maximum = self.delivery_max()
+        if maximum is not None and maximum < floor:
+            self.set_state("delivery_max_ns", None)
+        self.set_state("ledger_floor_ns", max(floor, self.state("ledger_floor_ns", 0)))
+        self.set_state("summary_floor_day", cutoff)
+        return True
+
+    def _prune_at_once(self, work, budget):
+        """The whole pass in one step, for a ledger without the indexes steps use."""
+        floor = work["floor"]
+        for session in self.ledger.sessions_before(floor):
+            # Every session with a record before the floor, as before steps.
+            if self._footprints:
+                self._footprints.pop(session, None)
+            # _prune_site_links below deletes the links of emptied sessions.
+            budget.use(self._prune_session(session, floor, unlink=False)[0])
+        self.ledger.delete_facts_before(floor)
+        self.ledger.delete_deliveries_before(floor)
+        if self.ledger.supports_skipped:
+            self.ledger.delete_skipped_before(floor)
+        self._prune_site_links(floor)
+        work["after"] = [0, 0]
+        summary = _PruneBudget(float("inf"), None)
+        self._prune_summary(work, summary)
+        budget.use(summary.used)
+
+    def _prune_site_links(self, floor):
+        """Delete the session links older than `floor` whose session keeps no record.
+
+        A single DELETE that tests every old link calls the compact ledger's
+        session-key function, and a statement that calls a function can fail
+        halfway. SQLite therefore keeps a statement journal of every page that
+        DELETE changes, in its temporary directory: a 16 MiB tmpfs in the
+        container. A day of links on a busy site outgrew it, the whole prune
+        rolled back, and every retry failed the same way. The links are read in
+        pages instead, and the stale ones are deleted by row id, so each DELETE
+        calls no function and changes at most SITE_LINK_PAGE rows.
+        """
+        stale = "NOT " + self.ledger.has_events_sql("session_site.session")
+        after = (-1, -1)
+        while True:
+            page = self.db.execute(
+                "SELECT event_ns,rowid," + stale + " FROM session_site"
+                " WHERE event_ns<? AND (event_ns,rowid)>(?,?) ORDER BY event_ns,rowid LIMIT ?",
+                (floor, *after, SITE_LINK_PAGE),
+            ).fetchall()
+            if not page:
+                return
+            gone = [row[1] for row in page if row[2]]
+            if gone:
+                self.db.execute(
+                    "DELETE FROM session_site WHERE rowid IN (" + ",".join("?" * len(gone)) + ")",
+                    gone,
+                )
+            after = page[-1][:2]

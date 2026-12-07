@@ -77,6 +77,26 @@ def loki_memory_guard(service, rendered):
         service.setdefault("environment", {})["GOMEMLIMIT"] = target
 
 
+# The accounting writer's memory limit in earlier templates.
+EARLIER_ACCOUNTING_MEMORY = ("192m",)
+
+
+def accounting_memory_guard(service, rendered):
+    """Raise the accounting writer's memory limit from an earlier default.
+
+    At 192 MiB a busy site's ledger pages no longer fit in memory and the
+    writer waits on the disk for them. Only a limit still equal to an earlier
+    template's default is raised. One an operator chose is kept: another value,
+    a limit under `deploy.resources`, or a `memswap_limit`, which a raised limit
+    could exceed. No limit is added where there is none.
+    """
+    limits = ((service.get("deploy") or {}).get("resources") or {}).get("limits") or {}
+    if "memory" in limits or "memswap_limit" in service:
+        return
+    if str(service.get("mem_limit", "")).strip().lower() in EARLIER_ACCOUNTING_MEMORY:
+        service["mem_limit"] = rendered["mem_limit"]
+
+
 def optional_probe_policy(record, selected):
     """Replace only explicitly reviewed optional omissions, retaining custom rules."""
     try:

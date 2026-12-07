@@ -13,6 +13,7 @@ from .compose_policy import (
     _container_port,
     _syslog_bindings,
     accounting_cpus,
+    accounting_memory_guard,
     loki_memory_guard,
     optional_probe_policy,
     prometheus_policy,
@@ -141,6 +142,13 @@ class CandidateMixin:
                     p.files[relative] = (p.stage / relative).read_bytes()
             for path in (p.stage / "usage").iterdir():
                 p.files["usage/" + path.name] = path.read_bytes()
+        if (
+            "fortilens-usage" in compose["services"]
+            and "fortilens-usage" in p.generated["services"]
+        ):
+            accounting_memory_guard(
+                compose["services"]["fortilens-usage"], p.generated["services"]["fortilens-usage"]
+            )
         if "fortilens-usage" in compose["services"] and p.settings.notifications.used():
             # Telegram and mail secrets reach the writer as one secret file; the
             # console writes it, the browser never reads it back.
@@ -467,12 +475,18 @@ class CandidateMixin:
 
     def _patch_token_file(self, p):
         # Keep the actual worker's token file, rather than assuming a template path.
+        # It must hold the token the exporter is given: a new one, or the stored
+        # one when this file was left behind with another. A matching file is
+        # left alone, so it does not restart the worker.
         secret = p.compose.get("secrets", {}).get("fortigate_api_token", {})
-        if secret.get("file") and load(self.secret_path, {}).get("token"):
-            path = Path(secret["file"])
-            path = path if path.is_absolute() else self.root / path
-            path = guarded(self.root, path.relative_to(self.root))
-            p.files[str(path.relative_to(self.root))] = (self.token() + "\n").encode()
+        if not secret.get("file"):
+            return
+        path = Path(secret["file"])
+        path = path if path.is_absolute() else self.root / path
+        path = guarded(self.root, path.relative_to(self.root))
+        data = (self.token() + "\n").encode()
+        if load(self.secret_path, {}).get("token") or (path.exists() and path.read_bytes() != data):
+            p.files[str(path.relative_to(self.root))] = data
 
     def _patch_published_ports(self, p):
         """Grafana and accounting ports, and a Grafana root URL that names the old port."""

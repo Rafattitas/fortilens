@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "portable"))
 import accounting as a
@@ -47,6 +48,19 @@ INVENTORY = {
         },
     ]
 }
+
+
+def zone_available(name):
+    """Whether accounting can load the zone `name` on this host.
+
+    Windows Python ships no IANA data unless the tzdata package is installed,
+    so tests skip the cases that need a zone such as Africa/Cairo there.
+    """
+    try:
+        a.tz(name)
+    except ValueError:
+        return False
+    return True
 
 
 def record(at="2026-10-20T12:00:00Z", **fields):
@@ -425,6 +439,62 @@ class AccountingTests(unittest.TestCase):
         latest = self.store.report("2026-10-29T00:00:00Z", "2026-10-30T00:00:00Z")
         self.assertEqual(latest["totals"]["upload_bytes"], 50)
         self.assertEqual(self.report()["totals"]["upload_bytes"], 100)
+
+    def long_session(self, count):
+        """Interim records of one session, a minute apart, with matching counters."""
+        rows, sent, received = [], 0, 0
+        for index in range(count):
+            sent, received = sent + 10 + index, received + 20 + index
+            rows.append(
+                record(
+                    "2026-10-20T12:%02d:00Z" % index,
+                    duration=str(60 * (index + 1)),
+                    sentdelta=str(10 + index),
+                    rcvddelta=str(20 + index),
+                    sentbyte=str(sent),
+                    rcvdbyte=str(received),
+                )
+            )
+        return rows
+
+    def test_a_session_over_the_recomputation_limit_keeps_counting_exactly(self):
+        rows = self.long_session(12)
+        unlimited = a.Store(":memory:", CONFIG, INVENTORY)
+        self.addCleanup(unlimited.close)
+        for index in range(0, len(rows), 3):
+            unlimited.ingest(rows[index : index + 3])
+        with patch.object(a, "SESSION_EVENTS_LIMIT", 4):
+            for index in range(0, len(rows), 3):
+                # Past the limit the batch still commits and the checkpoint moves.
+                self.store.ingest(rows[index : index + 3], checkpoint=index + 1)
+                self.assertEqual(self.store.state("checkpoint_ns"), index + 1)
+        for start, end in (
+            ("2026-10-20T00:00:00Z", "2026-10-21T00:00:00Z"),
+            ("2026-10-20T12:02:30Z", "2026-10-20T12:09:30Z"),
+        ):
+            self.assertEqual(
+                self.store.report(start, end)["totals"], unlimited.report(start, end)["totals"]
+            )
+        result = self.report()
+        self.assertEqual(result["totals"]["upload_bytes"], sum(10 + i for i in range(12)))
+        self.assertEqual([row["records"] for row in result["rows"]], [12])
+        self.assertIn(a.LONG_SESSION_FLAG, result["flags"])
+        # Counted once, however many batches derive the session in part.
+        self.assertEqual(self.store.diagnostics()["long_sessions"], 1)
+        self.assertNotIn("long_sessions", unlimited.diagnostics())
+
+    def test_a_record_older_than_a_long_sessions_cut_is_kept_but_not_counted(self):
+        rows = self.long_session(8)
+        with patch.object(a, "SESSION_EVENTS_LIMIT", 4):
+            for row in rows[:1] + rows[2:]:
+                self.store.ingest([row])
+            before = self.report()["totals"]
+            self.store.ingest([rows[1]], checkpoint=50)
+        self.assertEqual(self.store.state("checkpoint_ns"), 50)
+        self.assertEqual(self.report()["totals"], before)
+        diagnostics = self.store.diagnostics()
+        self.assertEqual(diagnostics["long_session_uncounted_records"], 1)
+        self.assertEqual(diagnostics["long_sessions"], 1)
 
     def test_late_records_beyond_retained_ledger_are_visible_rejections_not_recounts(self):
         self.store.ingest([record()])

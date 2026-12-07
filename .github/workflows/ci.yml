@@ -159,7 +159,14 @@ jobs:
       - name: Install management test dependencies
         run: python -m pip install -r management/requirements-test.txt
       - name: Run tests on the oldest supported management Python
-        run: python -m unittest discover -s tests -v
+        shell: bash
+        run: |
+          python -m unittest discover -s tests -v 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          # Dependencies are installed here, so a skip means a test module failed to import.
+          if grep -E '^(OK|FAILED) \(.*skipped=' "$RUNNER_TEMP/unit.log"; then
+            echo "::error::Tests were skipped in the job that installs the management dependencies."
+            exit 1
+          fi
 
   ubuntu-installer:
     name: Real Ubuntu systemd installer
@@ -180,8 +187,29 @@ jobs:
           sudo ./install.sh > "$RUNNER_TEMP/fortilens-install-repeat.log"
           sudo systemctl is-active --quiet fortilens-helper fortilens-web
           test "$(id -nG fortilens | tr ' ' '\n' | grep -c '^docker$')" = 0
+      - name: Mark this runner as a disposable test VM
+        # integration_management.py --installed deletes the registered project's
+        # volumes at the end and refuses to run without this marker.
+        run: sudo touch /run/fortilens-disposable-ci-vm
       - name: Accept actual host services and disposable monitoring deployment
         run: sudo env GITHUB_ACTIONS=true /opt/fortilens/venv/bin/python tests/integration/integration_management.py --installed
+      - name: Upgrade to a changed source, then roll back
+        shell: bash
+        run: |
+          installed=/opt/fortilens/src/management/__init__.py
+          healthy() {
+            sudo systemctl is-active --quiet fortilens-helper fortilens-web
+            health="$(curl -fsS http://127.0.0.1:3030/health)"
+            grep -q '"independent_of_monitoring":true' <<< "$health"
+          }
+          echo '# Upgrade check on a disposable runner' >> management/__init__.py
+          sudo ./install.sh --upgrade
+          healthy
+          sudo cmp management/__init__.py "$installed"
+          git checkout -- management/__init__.py
+          sudo ./install.sh --rollback-upgrade
+          healthy
+          sudo cmp management/__init__.py "$installed"
       - name: Show sanitized service logs on failure
         if: failure()
         run: |

@@ -12,6 +12,83 @@ The new engine complements Loki; it does not replace the raw store or certify un
 - Late records inside the retained ledger recompute affected sessions and replace prior contributions transactionally. Checkpoints commit with ingestion. Older-than-ledger arrivals are explicit rejections; they cannot recount retained summaries. Retention preserves an open-session baseline without contributing its bytes again.
 - Calendar days start at midnight in the accounting timezone. The default, `fortigate`, follows the FortiGate clock: every log carries its UTC offset (`tz`), the first one sets the offset, and a later change applies from the next local day, so days already counted keep their boundaries and only the day a change takes effect is shorter or longer. The offset never enters an event identity. A fixed IANA zone or UTC can be chosen instead. Engine intervals are **[start,end)**, with the exact start included and exact end excluded; the legacy Loki tables use their documented different range convention. Week means today plus the six previous whole calendar days. A fixed zone may switch to `fortigate` going forward; any other timezone or source identity change requires an explicit database rebuild, preventing mixed historical contracts.
 
+## Long-lived sessions
+
+A session's facts depend on its earlier records: byte counters are cumulative,
+and a reset, a close or a new MAC address changes how later records count. So
+when a batch adds records to a session, the writer takes the session's facts
+out of the summary rows, derives every retained event of the session again in
+time order and adds the facts back. For short sessions that is cheap. A
+connection that stays open for a day and logs every few minutes, such as a
+push-notification channel, would make that work grow with its age on every
+batch.
+
+Derivation is a left fold over the session's events in time order: only seven
+values pass from one event to the next. So when every new event sorts after
+every retained one, the old events derive to the same facts again, and only
+the new ones need deriving. After deriving a session in full, the writer keeps
+a footprint of it in memory when it has at least `TAIL_MIN_EVENTS` (16)
+retained events: the fold's end state, the summary rows its facts alone make,
+and the few label effects that can fire again (the newest application risk and
+device profile at a tie, the catalog names it sets, the earliest labelled and
+named record). At most 8,192 footprints and 32 MiB in all are kept, the least
+recently used dropped first. The next batch then derives only the new events
+and applies, in closed form, exactly what taking the old facts out and adding
+them back would do to each summary row. Stored facts, summary rows and state are byte for byte
+those of the full derivation. The one difference: old facts keep their row ids
+instead of being inserted again, so facts with the very same stamp can be read
+in another order in partial-day reports; no total depends on that order. In a
+compact database still holding version-1 fact rows, those rows also keep their
+stored encoding where the full path could rewrite them as version 2; they
+decode to the same values.
+
+A session is derived in full instead, as before, when any condition does not
+hold: it has no footprint (the first batches after a restart, or fewer than 16
+events), a new record does not sort after its retained ones, it was just linked
+to a website, it would pass `SESSION_EVENTS_LIMIT`, its new events are not
+exactly the batch's, a summary row no longer holds its counted facts or lacks
+a field the full derivation reads, or its footprint would be too large.
+Footprints are dropped when a batch fails, when the FortiGate's zone timeline
+changes, when [pruning](#pruning) changes the session, and when another database
+connection commits. `last_batch.derive` in the service state counts tail and
+full derivations, why each fell back, and the footprints held and their size.
+`TAIL_MIN_EVENTS = None` turns the tail path off. Any change to `_rollup`,
+`_app_rollup`, `_site_rollup`, `_person_rollup` or the `_remember_*` methods
+must keep `tests/test_accounting_incremental.py` passing: it compares the
+closed form with the literal take-out-and-add-back for every summary table.
+
+## Pruning
+
+Every hour, and before the first batch after a restart, the writer prunes what
+left the retention: ledger records, facts, deliveries and skipped records older
+than the checkpoint less the ledger retention (the floor), and summary rows
+older than theirs. An open session keeps its last record before the floor as a
+baseline anchor. A pass runs in steps (`Store.prune_step`), each its own
+transaction of at most `PRUNE_STEP_ROWS` (20,000) rows; the service also stops
+a step after 10 seconds and stores a batch before the next one. The first step
+raises `ledger_floor_ns` to the floor, so from then on reports refuse ranges
+before it and records older than it are rejected, as after a whole prune. Each
+step stores where it stopped (`prune_pass` in the state table), and a restart
+continues the pass.
+
+Sessions are pruned in the order of their first record before the floor, read
+through the event-time index from the previous pass's floor: every older record
+is an anchor an earlier pass kept, because records older than the floor are not
+ingested. A session left without records loses its website links with them.
+Then the pass deletes the remaining old links of sessions without records, the
+facts that deriving a session in full gave earlier anchors, old deliveries and
+skipped records, and last the summary rows, in pages of `PRUNE_PAGE` (512)
+rows. Once every step has run, the database is as the earlier single-transaction
+prune leaves it; `tests/test_accounting_prune.py` keeps that code as its oracle.
+A batch between steps may still derive a session from records the pass has not
+reached yet, as a batch before a whole prune would. A session whose records or
+facts a step changes loses its footprint and is derived in full again. A
+legacy-format ledger has no event-time index and prunes a pass in one step.
+The metrics `fortilens_accounting_prune_pending`,
+`fortilens_accounting_prune_seconds` and
+`fortilens_accounting_prune_longest_step_seconds` show a pass under way, how
+long the last one took in all and its longest step.
+
 ## Report reads during collection
 
 File-backed installations use a separate read-only SQLite connection and a short

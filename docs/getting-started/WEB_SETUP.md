@@ -29,12 +29,14 @@ host compatibility, Docker access, Compose and the management port; it creates
 the `fortilens` system user, a private state directory, a locked Python venv and
 two system services. It does **not** initialize or start a monitoring stack.
 
-Missing OS packages are reported. To explicitly authorize Ubuntu prerequisite
-installation, use `sudo ./install.sh --install-dependencies`. This option runs
-apt update and installs `python3-venv ca-certificates tzdata docker.io
-docker-compose-v2`; it is not an OS upgrade. Review Docker package compatibility
-first if the server already uses Docker's own packages. The normal command never
-installs system packages silently.
+Missing OS packages are reported, including `python3-venv`. To explicitly
+authorize Ubuntu prerequisite installation, use
+`sudo ./install.sh --install-dependencies`. This option runs apt update and
+installs `python3-venv ca-certificates tzdata`, plus `docker.io` when Docker is
+missing and `docker-compose-v2` when Docker Compose is missing; it is not an OS
+upgrade. It never removes a package: an existing Docker, including Docker's own
+`docker-ce` packages, is left in place, and apt stops instead if a package would
+have to be removed. The normal command never installs system packages silently.
 
 Repeat the same installer command to resume an interrupted installation or
 verify an installed one. It preserves the admin, bootstrap, service credentials,
@@ -374,8 +376,10 @@ The upgrade:
 1. Refuses to start while a console deployment or an earlier upgrade is
    unfinished, or when less than 1 GiB is free.
 2. Saves the current management source, `installation.json` and any service code
-   it will replace under `/var/lib/fortilens/control/upgrades/<time>/`, and tags
-   the current accounting and syslog images as `-pre-<time>`.
+   it will replace under `/var/lib/fortilens/control/upgrades/<time>/`. It keeps
+   the image of each accounting and syslog service it will rebuild, tagged
+   `-pre-<time>`, also when an adopted stack names it `:local`. It refuses to
+   start when it cannot find such an image.
 3. Replaces the allowlisted management source. It builds a new virtual
    environment only when `management/requirements.txt` changed. It then restarts
    both management units and waits for the web health check.
@@ -392,8 +396,10 @@ Settings, secrets, Grafana dashboards, Prometheus/Loki data and the accounting
 database are not changed. No service is added. If any step fails, the previous
 source, environment, service code and images are restored automatically and the
 previous version is started again. A rollback, automatic or with
-`--rollback-upgrade`, restarts only the services that were running before the
-upgrade.
+`--rollback-upgrade`, recreates only the services the upgrade rebuilt and that
+were running before it. It does not wait for a service that was already
+unhealthy before the upgrade, and it starts the management units again even
+when one of its steps fails.
 
 To return to the previous version after a completed upgrade:
 

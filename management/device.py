@@ -171,6 +171,8 @@ class DeviceMixin:
         if revision != state["revision"]:
             raise Problem("revision_conflict", "Save and use the latest settings revision.", 409)
         s = Settings.model_validate(state["settings"])
+        # The saved token goes only to the FortiGate it was entered for.
+        self.c.require_bound("token", state["settings"], state)
         token, ca = self.credentials(s)
         if not token:
             raise Problem("token_required", "Save the FortiGate API token first.")

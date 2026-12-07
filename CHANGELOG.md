@@ -1,5 +1,263 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade
+
+- No dashboard migration. The accounting database gains a
+  `person_daily` table on first start; nothing existing is rewritten. Upgrade
+  in place with `install.sh --upgrade`; it restarts the management service and
+  rebuilds the accounting service and the console gateway.
+- Names appear only for records received after the upgrade, and only when the
+  FortiGate learns sign-ins (FSSO, for example Active Directory polling). A
+  FortiGate that sends no names shows an empty People page with a note.
+- The accounting service's memory limit is 512 MiB. An installation still at the
+  earlier 192 MiB gets it at the next Apply in the console, which recreates only
+  the accounting service for it; a limit you set yourself is kept.
+
+### Usage by person
+
+- New **People** page under Recorded usage: usage per person for a period,
+  largest first, with each person's devices, last seen time and the share of
+  recorded usage that names a person. Select a person to list their devices.
+- The person comes from the `user` field of FortiGate traffic logs, or
+  `unauthuser` when the FortiGate learned the sign-in passively. Names are
+  compared without regard to case. The name is a label of the record: it never
+  changes device identities or byte arithmetic, and person totals are the named
+  part of device totals.
+- Devices, Live usage, Applications and Websites show the last person signed in
+  on a device beside it; device details show when.
+- New `/api/people`; device `profile` gains `person` and `person_ns`.
+- Guide: [usage by person](docs/operations/PEOPLE.md).
+
+### Fixed
+
+- **Accounting lag from long-lived connections.** Each batch derived every
+  affected session again from its first record. Connections that stay open for
+  a day and log every few minutes made that work grow with their age, so on a
+  busy site processing fell an hour or more behind during working hours. Such
+  a session's new records are now derived alone, from a footprint kept in
+  memory, with the same facts, summary rows and totals; see
+  [long-lived sessions](docs/architecture/ACCOUNTING_ENGINE.md#long-lived-sessions).
+  In a benchmark with sessions of 900 records, a batch took 26 s before and
+  under 1 s now ([measurements](docs/operations/CAPACITY.md#long-lived-sessions)).
+  The first batches after a restart still derive in full.
+- **Accounting stalls during the hourly cleanup.** The cleanup of old ledger
+  records ran in one transaction, and no new batch was stored until it ended:
+  about 3 minutes for an hour of old records on a busy test site, and 14 to
+  22 minutes while the service caught up on a backlog. It now runs in steps of
+  at most 10 seconds with a batch after each, continues after a restart, and
+  leaves the database as before; see
+  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). On the same site
+  an hour's cleanup now takes about 30 seconds in 9 steps, and the lag in
+  those hours stays at its usual peak of about 35 to 40 seconds
+  ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New metrics
+  show a cleanup under way and how long the last one took.
+- **FortiGate offset after a failed batch.** A batch that recorded a new
+  FortiGate UTC offset and then failed rolled the stored offset back but kept
+  using the new one, so later records without an offset field could be counted
+  on the wrong day. The stored offset is now read again after a failed batch.
+- **Accounting memory.** On a busy site the ledger pages the writer looks up no
+  longer fit in 192 MiB, so it read them from disk again and again and spent
+  about a quarter of its time waiting. The limit is now 512 MiB; see
+  [accounting memory](docs/operations/CAPACITY.md#accounting-memory).
+- **Hourly cleanup.** When the accounting ledger's cleanup fails, it is tried
+  again after 10 minutes. It was tried again before every batch, and on a busy
+  site each attempt ran for minutes before it rolled back, so new records were
+  read further and further behind.
+- **Usage per line** on the Internet links page loads in the console and the
+  report gateway. Both refused its route, so it worked only in the demo. A test
+  now checks every route the report page calls.
+- **FortiGate unreachable** is raised only when nothing arrives from the
+  FortiGate. One failed exporter probe, for example an endpoint the API token
+  may not read, raised the critical alert while everything else was collected.
+- **Line down**, disagreeing health checks and the provider report count a line
+  as down only when a health check reports it down and none reports it up. A
+  line that is not a member of a check, or a member turned off in SD-WAN, is no
+  longer an outage; in the provider report those intervals are unobserved, as
+  is the rest of an interval in which a member was turned off or on.
+- Telegram's "too many requests" and temporary mail-server replies (4xx) are
+  sent again with the retry delays instead of being marked failed, as is a
+  message every recipient refused when one refusal was temporary. A mail
+  server that refuses only some recipients is recorded as such, and a
+  scheduled report is not sent again to the recipients who received it.
+- A scheduled report whose usage or applications read was only busy is retried
+  later in its window instead of being sent with "Recorded usage is
+  unavailable" or without its applications.
+- **Applications** stops a long raw-record scan in time with "This range needs
+  more raw records than can be read in time", as the device report does,
+  instead of holding every other report meanwhile. **People** and **Websites**
+  stop the coverage scan of their first day in time and show the share as
+  unknown.
+- **Live usage** waits at most 20 seconds behind another read and then shows the
+  last result if it is at most a minute old, counting the wait, and the
+  heavy-device alert never uses an older one; a failed FortiGate read is not
+  repeated for 5 seconds, and the page no longer starts a new read every 10
+  seconds while one is still waiting.
+- The Internet links history reads only the WAN lines, the VDOM and the
+  configured health check from Prometheus, and the interface counters over the
+  last minutes only. Over 7 days the whole reply could exhaust the accounting
+  service's memory on a FortiGate with many interfaces.
+- Device details look each kept day up by the device instead of reading every
+  daily row of every device.
+- **Restore Previous Configuration** starts the services of the configuration
+  that ran before the Apply. It started those of the draft it undid, so a
+  collector the draft turned off, such as accounting, stayed stopped while the
+  job said the previous configuration was restored.
+- After a failed Apply or a rollback, Settings show the draft as saved but not
+  applied, and the configuration that runs as applied. Before, the draft was
+  marked applied, and Check the draft asked to save the form again.
+- A saved FortiGate API token or mail password is sent only to the server it
+  was entered for, also by Test Connection, interface discovery, Check the
+  draft and test messages. After a rollback a draft could name another server
+  than the restored secret's, and these sent the secret there. After rolling
+  back a first install, whose files are kept, its secrets still work for the
+  servers they were entered for, also when a later Apply is rolled back to
+  those files. A rollback keeps an alert secrets file the undone Apply
+  created; a mail password in it that was entered for another mail server
+  than the restored one must be entered again before it is sent, unless a
+  later rollback restores the server it was entered for. When a draft
+  without a mail login is applied, a mail password entered for another mail
+  server is not kept: a typed one is discarded and a stored one removed, so a
+  login added later does not send it to the new server. A rollback restores a
+  removed password with its server. A mail password written by an Apply that
+  has not finished, such as one interrupted after writing its files, counts as
+  entered for that Apply's mail server, not the applied one. A configuration
+  plan prepared before upgrading to this release is refused at Apply: prepare
+  it again. After a downgrade, once the earlier release has applied or rolled
+  back a configuration, the mail password must be entered again after
+  upgrading back. Rolling back an earlier release's Apply that created the
+  alert secrets file keeps the file, and its mail password must be entered
+  again. Until it is entered again, a stored mail password keeps the binding
+  the earlier release gave it: the applied mail server, and after rolling
+  back an earlier release's Apply, the server applied before it. Enter it
+  again after upgrading if an earlier release applied a mail server change
+  without a mail login, or rolled back an Apply that created the file.
+- An Apply rewrites the accounting service's copy of the FortiGate API token
+  when it differs from the exporter's, so both read the FortiGate with the
+  same token; a matching copy is left alone and restarts nothing.
+- An Apply or rollback whose answer did not arrive shows **Deployment status
+  unavailable** with **Refresh deployment status**. Before, Save, Test
+  Connection, Discover and Apply stayed disabled until the page was reloaded.
+  Applying while another Apply or rollback runs now follows that one.
+- **Save draft** with a field to correct in another section opens that section
+  and points at the field. It did nothing, for example on first setup with the
+  FortiGate address still empty. A save the server refuses names the sections
+  of the fields to review.
+- Sign-in counts only rejected attempts toward its limit of 10 a minute per
+  address. Successful ones counted too, so behind a local proxy, where every
+  browser has the same address, signing in often could lock everyone out for a
+  minute. Checking a password no longer holds up every signed-in request.
+- One session with more than 10,000 retained records, such as a camera or VPN
+  connection logged every 2 minutes with ledger retention raised to 30 days,
+  stopped all usage accounting: every batch was refused and read again. Such a
+  session now keeps its older records as counted and derives only its newest
+  10,000 again. Its records are flagged and the processing details count it.
+- The offline copy to compact storage (`accounting_migrate.py`) copies and
+  verifies the application, website and device-profile tables too. It left them
+  out while still reporting the copy as verified, so after switching to the
+  copy past Applications were empty and Websites coverage showed 0. A table it
+  does not know now stops the copy. `--slim` verifies these tables as well.
+- With a fixed accounting timezone whose clock change skips midnight, such as
+  Africa/Cairo, the spring-forward day starts at 01:00 and counts as a whole
+  day. It was treated as part of a day, so "Last 7 days" covering it failed with
+  "Partial-day detail expired" and Websites refused periods starting on it.
+- **Websites** keeps a session's link to its site while any record of the
+  session is kept. The link expired with the record that named the site, so a
+  later Application Control or Web Filter record for the same session counted
+  its bytes for the site a second time, and later traffic of the session was
+  not counted for the site. Expired links are removed a page at a time:
+  removing them in one statement needed more temporary space than the
+  container has, so the hourly cleanup failed.
+- `install.sh --upgrade` keeps the accounting and syslog images of a stack
+  adopted from the command line, which names them `:local`, and a failed
+  upgrade or `--rollback-upgrade` returns to them. No copy was kept, so a
+  rollback ran the new image beside the previous code and still reported
+  success. The upgrade refuses to start when it cannot find an image to keep.
+- The restore after a failed upgrade, and `--rollback-upgrade`, recreate only
+  the services the upgrade rebuilt. A failure before the rebuild, such as pip
+  unable to reach PyPI, no longer restarts the accounting service, the portal
+  and the receiver. A service that was unhealthy before the upgrade, such as
+  the receiver while Alloy is down, no longer fails the restore, and a restore
+  step that fails no longer leaves the management console stopped. An
+  interruption while the management environment was being replaced left none
+  to start; the previous one is now put back.
+- `install.sh` with an HTTPS certificate chain that does not include its root,
+  such as the `fullchain.pem` of a public CA, passes its readiness check. On
+  Python before 3.13 (Ubuntu 24.04 has 3.12) the check verified only a
+  self-signed certificate, so the installation was never recorded as finished
+  and an upgrade and its restore both failed.
+- `install.sh --install-dependencies` installs Ubuntu's Docker packages only
+  when Docker or Docker Compose is missing, and never lets apt remove a
+  package. On a server with Docker's own `docker-ce`, apt could remove it to
+  install `docker.io`, stopping every container. Without `python3-venv` the
+  installer now stops
+  first and names the package, instead of failing later with "Required host
+  operation failed: python3".
+- Diagnostics warn (`accounting_scope`) when, for an hour, logs come only from
+  another FortiGate serial number or VDOM, and name it. After a FortiGate
+  replacement or an HA failover to a unit with another serial, nothing was
+  counted while every accounting check passed. `accounting_poll` names the
+  engine's last error and fails when processing stopped at the accounting
+  database limit; that showed only as "catching up".
+- The online demo opens the **Firewall dashboard** when a link to it is
+  opened or the page is reloaded on it. It reloaded endlessly. The console
+  now reloads at most once to load a view opened directly; if the page that
+  comes back still has no frame for the view, it loads the view itself.
+- **Applications**, **Websites** and **People** read their own data when the
+  period, the VLAN or Refresh changes. They first waited for a full device
+  report, a year-long scan for "This year", and when that report failed the
+  previous period's rows stayed. Rows are now dimmed while the new reply
+  loads and cleared when it fails, and the VLAN filter lists the FortiGate's
+  VLANs when one of these pages is opened directly.
+- **Live usage** shows "Not measured" for a line whose interface counters gave
+  no rate, for example after a counter reset. Its tile read "0 bps" while the
+  link list said "Measuring". The all-lines figures, which add only the
+  measured lines, now say so, for example "1 of 2 lines measured".
+- Signing out of the reports stops Live usage and clears Applications,
+  Websites, People, Live usage and the line usage on Internet links, with the
+  chosen person, website or category, and every search box. Live usage kept
+  asking every 10 seconds without a sign-in, those pages kept their names and usage, and a request
+  still on its way could end the next sign-in.
+- Keyboard focus stays on the same row, tile or button when Live usage
+  refreshes and when a person, website, category or line is chosen. Focus
+  dropped to the top of the page every 10 seconds, so keyboard and
+  screen-reader users lost their place. Closing device details returns to the
+  row even when Live usage redrew it meanwhile.
+- While another person or website loads, a redraw of People or Websites, such
+  as typing in the search box, keeps naming the one whose devices are shown.
+  It put the new name over the previous one's devices. Clear is offered
+  whenever a person or website is shown, and the demo's Websites page opens
+  on the overview, as an installation does. In Recent 5 minutes, which keeps
+  no person or website totals, the title names the chosen one and Clear
+  drops it; it kept the name of the one shown before and Clear changed
+  nothing.
+
+### Internal
+
+- The Python 3.11 CI job and the packaged release run fail when a test is
+  skipped, as the Python 3.12 job already did. Management test modules skip
+  when they cannot be imported, so a management change that fails only on
+  Python 3.11 passed both with every management test skipped.
+- Tests check that the management helper refuses another local user, a wrong
+  key and a wrong path, and that the console proxy of an applied configuration
+  refuses traversal and unlisted paths with their exact errors. The earlier
+  console test used an unapplied configuration, which is refused anyway.
+- Upgrade tests cover a new management version that cannot read the
+  configuration after its environment was replaced, one whose console does not
+  answer, and a restore whose console does not answer, finished by
+  `--rollback-upgrade`. The real installer CI job now upgrades its installation
+  to a changed source and rolls it back, checking the services after each.
+- Dependabot proposes new digests of the `python:3.12-slim` base image of the
+  three Dockerfiles. The repository governance guide records the version of
+  each image `compose.json` pins by digest, as far as the repository shows it,
+  and how to scan the images by hand; a test checks every digest is listed.
+- `integration_management.py --installed`, whose teardown deletes the
+  registered project's volumes, also requires a marker file that only the CI
+  workflow writes, and refuses a project that already has volumes. It checked
+  only `GITHUB_ACTIONS=true` and root, so the CI command copied onto a newly
+  installed server could delete its stack's volumes.
+
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 
 ### Upgrade

@@ -167,6 +167,7 @@ const titles = {
     'Recorded Internet usage by application and category, and the devices that used them.'
   ],
   websites: ['Websites', 'Recorded Internet usage by website, and the devices that visited them.'],
+  people: ['People', 'Recorded Internet usage by the person signed in on each device.'],
   live: [
     'Live usage',
     'Who is using the Internet right now, from FortiGate realtime session statistics.'
@@ -192,6 +193,7 @@ const pageGroups = {
   vlans: 'Recorded usage',
   applications: 'Recorded usage',
   websites: 'Recorded usage',
+  people: 'Recorded usage',
   reports: 'Recorded usage',
   quality: 'Recorded usage',
   alerts: 'System',
@@ -319,14 +321,19 @@ function requestError(code, write) {
   );
 }
 function responseError(data, fallback) {
-  return typeof data?.error === 'string' &&
+  const error =
+    typeof data?.error === 'string' &&
     /^[a-z][a-z0-9_]{0,79}$/.test(data.error) &&
     typeof data.message === 'string' &&
     data.message.length > 0 &&
     data.message.length <= 600 &&
     !/[\x00-\x1f\x7f]/.test(data.message)
-    ? safeError(data.message, data.error)
-    : safeError(fallback);
+      ? safeError(data.message, data.error)
+      : safeError(fallback);
+  // A rejected save lists the names of its fields, never their values.
+  const fields = Array.isArray(data?.fields) ? data.fields : [];
+  error.fields = fields.filter(f => typeof f === 'string' && f.length <= 200).slice(0, 30);
+  return error;
 }
 async function requestJSON(path, options = {}, timeoutMs = 60000) {
   const controller = new AbortController(),
@@ -648,6 +655,8 @@ function signedOut() {
   $('deployment').hidden = true;
   $('deployment-history').hidden = true;
   $('console-frame').removeAttribute('src');
+  // A reload that ends at sign-in may reload once more after it.
+  forgetInitialReload();
   $('workspace').hidden = true;
   $('auth').hidden = false;
   $('auth-form').reset();
@@ -767,7 +776,11 @@ async function saveDraft({quiet = false} = {}) {
     const value = $(id).value.trim();
     if (value) body[key] = value;
   }
-  state.view = await api('/api/settings', body);
+  try {
+    state.view = await api('/api/settings', body);
+  } catch (error) {
+    throw sectionsError(error);
+  }
   $('telegram-token').value = '';
   $('smtp-password').value = '';
   state.plan = null;
@@ -781,6 +794,62 @@ async function saveDraft({quiet = false} = {}) {
         : 'Configuration draft saved. Review and apply when ready.'
     );
   return state.view;
+}
+// The form is novalidate: only the open section is shown, and the browser
+// cannot point at a field in a hidden one, so Save draft did nothing. Check
+// every field here and open the section of the first one to correct.
+function checkDraftFields() {
+  renderDraftInputs();
+  const field = [...$('configuration-form').elements].find(
+    x => x.willValidate && !x.checkValidity()
+  );
+  if (!field) return;
+  const section = field.closest('[data-form-section]')?.dataset.formSection;
+  if (section && section !== state.section) selectSection(section);
+  field.reportValidity();
+  throw safeError(
+    'Review ' +
+      (field.labels?.[0]?.textContent.trim() || 'the highlighted field') +
+      (section ? ' in ' + (SECTION_NAMES[section] || section) : '') +
+      '. ' +
+      field.validationMessage,
+    'invalid_fields'
+  );
+}
+// The Settings section of a field a rejected save names, such as
+// "settings.retention.loki_days", or null.
+function fieldSection(field) {
+  const named = {
+    api_token: 'connection',
+    replace_token: 'connection',
+    custom_ca: 'connection',
+    replace_ca: 'connection',
+    acknowledge_insecure_tls: 'connection',
+    wan_interfaces: 'interfaces',
+    wan_speeds: 'interfaces',
+    optional_exporter_exclusions: 'monitoring',
+    notifications: 'alerts',
+    telegram_bot_token: 'alerts',
+    smtp_password: 'alerts'
+  };
+  const inputs = [...document.querySelectorAll('[data-setting]')],
+    parts = field.replace(/^settings\./, '').split('.');
+  for (; parts.length; parts.pop()) {
+    const name = parts.join('.'),
+      input = inputs.find(x => x.dataset.setting === name),
+      section = input?.closest('[data-form-section]')?.dataset.formSection || named[name];
+    if (section) return section;
+  }
+  return null;
+}
+// A rejected save also names the sections that hold its fields.
+function sectionsError(error) {
+  const found = [...new Set((error.fields || []).map(fieldSection).filter(Boolean))];
+  if (error.code !== 'invalid_fields' || !found.length) return error;
+  return safeError(
+    errorText(error) + ' Check ' + found.map(s => SECTION_NAMES[s] || s).join(', ') + '.',
+    error.code
+  );
 }
 function selectSection(section) {
   state.section = section;
@@ -1301,13 +1370,35 @@ function pageEnabled(page) {
       ? f.wan
       : page === 'websites'
         ? f.accounting && f.websites
-        : ['devices', 'reports', 'applications', 'live', 'quality'].includes(page)
+        : ['devices', 'people', 'reports', 'applications', 'live', 'quality'].includes(page)
           ? f.accounting
           : page === 'vlans'
             ? f.vlans
             : page === 'monitoring'
               ? f.wan || f.sla || f.interfaces || f.server
               : true;
+}
+// Reload at most once per destination to get the frame in the initial HTML. A
+// load that still has none, such as a view with no initial page, builds the
+// frame itself instead of reloading again and again.
+const INITIAL_RELOAD = 'fortilens.initialReload';
+function reloadForInitialView(href) {
+  try {
+    if (sessionStorage.getItem(INITIAL_RELOAD) === href) {
+      sessionStorage.removeItem(INITIAL_RELOAD);
+      return false;
+    }
+    sessionStorage.setItem(INITIAL_RELOAD, href);
+    return true;
+  } catch {
+    // Without storage a loop cannot be detected, so do not reload.
+    return false;
+  }
+}
+function forgetInitialReload() {
+  try {
+    sessionStorage.removeItem(INITIAL_RELOAD);
+  } catch {}
 }
 function navigate(page) {
   // Status was merged into Health; its old links still arrive.
@@ -1323,13 +1414,19 @@ function navigate(page) {
   route.hash = page;
   // Legacy hash links remain valid. If the server could not know that first
   // destination (including immediately after sign-in), request its initial HTML.
-  if (state.initialNavigation && embedded && $('console-frame').dataset.initialView !== page) {
+  if (
+    state.initialNavigation &&
+    embedded &&
+    $('console-frame').dataset.initialView !== page &&
+    reloadForInitialView(route.href)
+  ) {
     $('workspace').hidden = true;
     $('workspace-loading').hidden = false;
     if (route.href === location.href) location.reload();
     else location.replace(route.href);
     return;
   }
+  if (state.initialNavigation) forgetInitialReload();
   state.initialNavigation = false;
   $('workspace').classList.toggle('console-mode', embedded);
   document.title = titles[page][0] + ' · FortiLens';
@@ -1416,6 +1513,7 @@ function loadConsole(page) {
     reports: '/console/?section=reports#reports',
     applications: '/console/?section=applications#applications',
     websites: '/console/?section=websites#websites',
+    people: '/console/?section=people#people',
     live: '/console/?section=live#live',
     monitoring: state.system.links.dashboard
   };
@@ -1745,17 +1843,22 @@ async function watchJob(id) {
     }
     state.jobTimer = setTimeout(() => watchJob(id).catch(e => notice(errorText(e), true)), 1200);
   } catch (error) {
-    state.jobUnknown = true;
-    state.jobPending = false;
-    updateDeploymentControls();
-    $('deployment').hidden = false;
-    $('deployment-title').textContent = 'Deployment status unavailable';
-    $('deployment-status').textContent = 'Unknown';
-    $('deployment-message').textContent =
-      errorText(error) +
-      ' Deployment may still be running. Refresh deployment status and review Health before repeating Apply or rollback.';
+    showDeploymentUnknown(error);
     notice(errorText(error), true);
   }
+}
+// The outcome is unknown: Apply and rollback stay locked, and the deployment
+// panel offers Refresh deployment status, which unlocks them once it is known.
+function showDeploymentUnknown(error) {
+  state.jobUnknown = true;
+  state.jobPending = false;
+  updateDeploymentControls();
+  $('deployment').hidden = false;
+  $('deployment-title').textContent = 'Deployment status unavailable';
+  $('deployment-status').textContent = 'Unknown';
+  $('deployment-message').textContent =
+    errorText(error) +
+    ' Deployment may still be running. Refresh deployment status and review Health before repeating Apply or rollback.';
 }
 async function beginDeployment(path, body) {
   if (state.jobPending || state.jobUnknown || jobActive(state.job))
@@ -1772,12 +1875,30 @@ async function beginDeployment(path, body) {
     await watchJob(job.job_id);
   } catch (error) {
     state.jobPending = false;
+    if (error.code === 'deployment_busy') {
+      // Another Apply or rollback runs, perhaps from another window: follow it.
+      const latest = (await loadSystem()) ? state.system?.latest_job : null;
+      if (latest) {
+        restoreLatestJob(latest);
+        throw safeError(
+          'Another Apply or rollback was already running, so this one was not started. Review the deployment status before trying again.',
+          'deployment_busy'
+        );
+      }
+    }
     if (
-      ['network', 'timeout', 'invalid_response', 'internal_error', 'operation_failed'].includes(
-        error.code
-      )
-    )
-      state.jobUnknown = true;
+      [
+        'network',
+        'timeout',
+        'invalid_response',
+        'internal_error',
+        'operation_failed',
+        'deployment_busy'
+      ].includes(error.code)
+    ) {
+      $('deployment-events').replaceChildren();
+      showDeploymentUnknown(error);
+    }
     updateDeploymentControls();
     throw error;
   }
@@ -1821,7 +1942,10 @@ $('signout').addEventListener('click', () =>
 );
 $('configuration-form').addEventListener('submit', e => {
   e.preventDefault();
-  action($('save'), saveDraft);
+  action($('save'), async () => {
+    checkDraftFields();
+    await saveDraft();
+  });
 });
 $('settings-section-picker').addEventListener('change', () =>
   selectSection($('settings-section-picker').value)
@@ -2231,10 +2355,14 @@ $('deployment-refresh').addEventListener('click', () =>
   action($('deployment-refresh'), async () => {
     if (!(await loadSystem())) return;
     const latest = state.system?.latest_job;
-    if (latest) {
-      state.jobUnknown = false;
-      restoreLatestJob(latest);
-    } else notice('No deployment history was returned. Review Health before retrying.', true);
+    state.jobUnknown = false;
+    if (latest) restoreLatestJob(latest);
+    else {
+      // The helper recorded no Apply or rollback, so none is running.
+      $('deployment').hidden = true;
+      updateDeploymentControls();
+      notice('No deployment history was returned. Review Health before retrying.', true);
+    }
   })
 );
 $('history-lookup-form').addEventListener('submit', e => {
@@ -2978,6 +3106,8 @@ for (const node of document.querySelectorAll('.nav-icon')) {
       applications: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
       websites:
         'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M9 4.500c-1 3.500-1 11.500 0 15M15 4.500c1 3.500 1 11.500 0 15',
+      people:
+        'M9 11a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7M3 20c0-3.300 2.700-6 6-6s6 2.700 6 6M16 4.500a3 3 0 0 1 0 6M18 14c1.800.700 3 2.900 3 6',
       reports: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
       live: 'M5 12a7 7 0 0 1 14 0M8.500 12a3.500 3.500 0 0 1 7 0M12 12h.01',
       monitoring: 'M3 4h18v14H3zM7 14l3-4 3 3 4-5',
