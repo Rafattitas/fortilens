@@ -661,8 +661,9 @@ the busiest hours of the Thursday before (ledger retention is three days
 there), so this covers the busy ingest and heavy deletion that the records
 above left unverified. Read afterwards from the hourly maxima of the prune and
 lag metrics in Prometheus on the same test installation, still running
-`02d1e53` (rc.9). Prune time is the last pass's duration, so an hour's row can
-show the pass of the hour before.
+`02d1e53` (rc.9). Prune time is the time the last pass spent in its steps,
+without the batches stored between them, so an hour's row can show the pass of
+the hour before.
 
 | Hours (UTC) | Prune time | Longest step | Lag peak per hour |
 |---|---|---|---|
@@ -670,8 +671,10 @@ show the pass of the hour before.
 | 07:00 to 17:00 | 85 to 103 s | 6.0 to 10.7 s | 0.62 to 0.75 min |
 | 17:00 to 21:00 | 11 to 40 s | 3.8 to 5.8 s | 0.60 to 0.66 min |
 
-The longest step went slightly over the 10-second budget once (10.7 s). The
-service logged no failed prune that day. It logged one failed poll,
+The longest step reached 10.7 s, slightly over the 10-second budget: the budget
+is checked between pieces of work, and a step's time also counts the wait for
+the engine lock and, for the last step, handing freed space back. The service
+logged no failed prune that day. It logged one failed poll,
 `accounting_poll_failed code=accounting_storage_unavailable`, at 11:27 UTC
 (and one more since rc.9, at 00:18 UTC on 5 December); the lag peak of that
 hour was 0.69 min, so the next polls went on.

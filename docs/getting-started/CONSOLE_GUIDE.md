@@ -105,8 +105,8 @@ days), then shows the current state under **Right now**.
   its share of sessions with their average and peak count over the period (the
   count right now is under Live usage), average rates, average loss, time spent losing 5% or
   more (the loss warning in Settings), down time, how full it is (when its
-  speed is set in Settings → Network Interfaces) and whether its health checks
-  agree. "Busy" is the use in the busiest 5% of intervals.
+  speed is set in Settings → Network Interfaces & WAN) and whether its health
+  checks agree. "Busy" is the use in the busiest 5% of intervals.
 - **When it happened** shows each line over the period: working, losing
   packets, down, or no evidence. A purple stripe under a line marks intervals
   where its health checks disagreed. Point at an interval to see its time and
@@ -191,7 +191,7 @@ history and the identity evidence behind its name.
 A device is identified by its MAC address when the FortiGate reports one. Names
 come from the FortiGate and are not authenticated user accounts. An IP or name
 change can split a device into several rows. When the FortiGate knows who signed
-in on a device, the last person is shown beside it.
+in on a device known by its MAC address, the last person is shown beside it.
 
 ### People
 

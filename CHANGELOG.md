@@ -22,9 +22,9 @@
   it again.
 - Enter the mail password again in Settings → Alerts & Reports, then apply, if
   an earlier release applied a change of mail server while no mail login was
-  set, or undid the Apply that first turned on Telegram or email alerts, with
-  Restore Previous Configuration or after that Apply failed. Until then the
-  stored password counts as entered for the mail server applied now.
+  set, or undid the first Apply that changed anything in Alerts & Reports,
+  with Restore Previous Configuration or after that Apply failed. Until then
+  the stored password counts as entered for the mail server applied now.
 
 ### Usage by person
 
@@ -37,7 +37,7 @@
   changes device identities or byte arithmetic, and person totals are the named
   part of device totals.
 - Devices, Live usage, Applications and Websites show the last person signed in
-  on a device beside it; device details show when.
+  beside each device known by its MAC address; device details show when.
 - New `/api/people`; device `profile` gains `person` and `person_ns`.
 - Guide: [usage by person](docs/operations/PEOPLE.md).
 
@@ -57,13 +57,14 @@
   records ran in one transaction, and no new batch was stored until it ended:
   about 3 minutes for an hour of old records on a busy test site, and 14 to
   22 minutes while the service caught up on a backlog. It now runs in steps of
-  about 10 seconds with a batch after each, continues after a restart, and
-  leaves the database as before; see
+  at most 20,000 rows or about 10 seconds with a batch after each, continues
+  after a restart, and leaves the database as before; see
   [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). On the same site
-  an hour's cleanup now takes about 30 seconds in the evening and 1.5 to
-  2 minutes on a busy working day, and the hourly peak of the lag stays under
-  a minute ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New
-  metrics show a cleanup under way and how long the last one took.
+  an hour's cleanup now takes about 30 seconds in the evening and about
+  1.5 minutes (85 to 103 seconds) in the busy hours of a working day, and the
+  hourly peak of the lag stays under a minute
+  ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New metrics
+  show a cleanup under way and how long the last one took.
 - **FortiGate offset after a failed batch.** A batch that recorded a new
   FortiGate UTC offset and then failed rolled the stored offset back but kept
   using the new one, so later records without an offset field could be counted
@@ -118,16 +119,17 @@
 - After a failed Apply or a rollback, Settings show the draft as saved but not
   applied, and the configuration that runs as applied. Before, the draft was
   marked applied, and Check the draft asked to save the form again.
-- Test Connection, interface discovery, Check the draft and test messages
-  send a saved FortiGate API token or mail password only to the server it was
-  entered for, as Save already did. After a rollback a draft could name
-  another server than the restored secret's, and these sent the secret there. After rolling
-  back a first install, whose files are kept, its secrets still work for the
-  servers they were entered for, also when a later Apply is rolled back to
-  those files. A rollback keeps an alert secrets file the undone Apply
-  created; a mail password in it that was entered for another mail server
-  than the restored one must be entered again before it is sent, unless a
-  later rollback restores the server it was entered for. When a draft
+- Test Connection, interface discovery and test messages send a saved FortiGate
+  API token or mail password only to the server it was entered for, and Check
+  the draft refuses a plan that would send it elsewhere; v0.7.2 checked this
+  only when saving. After a rollback a draft could name another server than the
+  restored secret's, and these sent the secret there or prepared an Apply that
+  did. After rolling back a first install, whose files are kept, its secrets
+  still work for the servers they were entered for, also when a later Apply
+  is rolled back to those files. A rollback keeps an alert secrets file the
+  undone Apply created; a mail password in it that was entered for another
+  mail server than the restored one must be entered again before it is sent,
+  unless a later rollback restores the server it was entered for. When a draft
   without a mail login is applied, a mail password entered for another mail
   server is not kept: a typed one is discarded and a stored one removed, so a
   login added later does not send it to the new server. A rollback restores a
@@ -136,17 +138,16 @@
   entered for that Apply's mail server, not the applied one. A configuration
   plan prepared before upgrading to this release is refused at Apply: prepare
   it again. After a downgrade, once the earlier release has applied or rolled
-  back a configuration, the mail password must be entered again after
-  upgrading back. Rolling back an earlier release's Apply that created the
-  alert secrets file keeps the file, and its mail password must be entered
-  again. Until it is entered again, a stored mail password keeps the binding
-  the earlier release gave it: the applied mail server, and after rolling
-  back an earlier release's Apply, the server applied before it. Enter it
-  again after upgrading if an earlier release applied a mail server change
-  without a mail login, or rolled back an Apply that created the file. Not
-  changed: rolling back to a plan older than the latest can still leave a
-  later plan's mail password for the accounting service to send to the
-  restored mail server.
+  back a configuration, the mail password must be entered again after upgrading
+  back. Rolling back an earlier release's Apply that created the alert secrets
+  file keeps the file, and its mail password must be entered again. Until
+  it is entered again, a stored mail password keeps the binding the earlier
+  release gave it: the applied mail server, and after rolling back an earlier
+  release's Apply, the server applied before it. Enter it again after upgrading
+  if an earlier release applied a mail server change without a mail login, or
+  rolled back an Apply that created the file. Not changed: rolling back to a
+  plan older than the latest can still leave a later plan's mail password for
+  the accounting service to send to the restored mail server.
 - An Apply rewrites the accounting service's copy of the FortiGate API token
   when it differs from the exporter's, so both read the FortiGate with the
   same token; a matching copy is left alone and restarts nothing.
@@ -158,10 +159,12 @@
   and points at the field. It did nothing, for example on first setup with the
   FortiGate address still empty. A save the server refuses names the sections
   of the fields to review.
-- Sign-in counts only rejected attempts toward its limit of 10 a minute per
-  address. Successful ones counted too, so behind a local proxy, where every
-  browser has the same address, signing in often could lock everyone out for a
-  minute. Checking a password no longer holds up every signed-in request.
+- In a web-managed installation, sign-in counts only rejected attempts toward
+  its limit of 10 a minute per address. Successful ones counted too, so behind
+  a local proxy, where every browser has the same address, signing in often
+  could lock everyone out for a minute. Checking a password no longer holds up
+  every signed-in request. The report sign-in of a command-line installation
+  (`--enable-portal`) still counts every attempt.
 - One session with more than 10,000 retained records, such as a camera or VPN
   connection logged every 2 minutes with ledger retention raised to 30 days,
   stopped all usage accounting: every batch was refused and read again. Such a
@@ -205,16 +208,14 @@
   when Docker or Docker Compose is missing, and never lets apt remove a
   package. On a server with Docker's own `docker-ce`, apt could remove it to
   install `docker.io`, stopping every container. Without `python3-venv` the
-  installer now stops
-  first and names the package, instead of failing later with "Required host
-  operation failed: python3".
+  installer now stops first and names the package, instead of failing later
+  with "Required host operation failed: python3".
 - Health and `setup.py doctor` warn (`accounting_scope`) when, for an hour,
   logs come only from another FortiGate serial number or VDOM, and name it.
   After a FortiGate replacement or an HA failover to a unit with another
-  serial, nothing was
-  counted while every accounting check passed. `accounting_poll` names the
-  engine's last error and fails when processing stopped at the accounting
-  database limit; that showed only as "catching up".
+  serial, nothing was counted while every accounting check passed.
+  `accounting_poll` names the engine's last error and fails when processing
+  stopped at the accounting database limit; that showed only as "catching up".
 - The online demo opens the **Firewall dashboard** when a link to it is
   opened or the page is reloaded on it. It reloaded endlessly. The console
   now reloads at most once to load a view opened directly; if the page that
@@ -232,8 +233,8 @@
 - Signing out of the reports stops Live usage and clears Applications,
   Websites, People, Live usage and the line usage on Internet links, with the
   chosen person, website or category, and every search box. Live usage kept
-  asking every 10 seconds without a sign-in, those pages kept their names and usage, and a request
-  still on its way could end the next sign-in.
+  asking every 10 seconds without a sign-in, those pages kept their names and
+  usage, and a request still on its way could end the next sign-in.
 - Keyboard focus stays on the same row, tile or button when Live usage
   refreshes and when a person, website, category or line is chosen. Focus
   dropped to the top of the page every 10 seconds, so keyboard and
@@ -293,7 +294,7 @@ in v0.7.4.
   address objects and address groups. Without that permission the pages say so
   and show everything else.
 - How full a line is shows only for lines whose speed is set in Settings →
-  Network Interfaces.
+  Network Interfaces & WAN.
 
 ### Who uses each line
 
@@ -321,13 +322,13 @@ in v0.7.4.
   shown only for an incident.
 - Both, and the devices of an incident, name the SD-WAN rules that can carry
   each device's traffic, in the order the FortiGate checks them, for example
-  "engineering → uplink-b". They are matched on the device's address and MAC address
-  against the rules' source objects. A rule limited to some destinations, such
-  as Office 365, is listed before the rule that takes the rest. A source that
-  cannot be judged from an address, such as an FQDN object, is marked "maybe".
-  FortiLens reads the firewall address objects for this, read-only and at most
-  every 5 minutes; when the API token cannot read them, the pages say so and
-  show the rest.
+  "engineering → uplink-b". They are matched on the device's address and
+  MAC address against the rules' source objects. A rule limited to some
+  destinations, such as Office 365, is listed before the rule that takes the
+  rest. A source that cannot be judged from an address, such as an FQDN object,
+  is marked "maybe". FortiLens reads the firewall address objects for this,
+  read-only and at most every 5 minutes; when the API token cannot read them,
+  the pages say so and show the rest.
 
 ## v0.7.2 — 2026-11-25 — Loki gets a memory limit, failed alerts are sent again, and one Health page
 

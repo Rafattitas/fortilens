@@ -2,7 +2,8 @@
 
 **People** shows who used the Internet: recorded usage grouped by the person
 signed in on each device, and the devices each person used. Elsewhere in the
-console, a device shows the last person signed in on it beside its name.
+console, a device known by its MAC address shows the last person signed in on
+it beside its name.
 
 FortiLens does not authenticate anyone. The names come from the FortiGate, and
 only when the FortiGate knows them. A FortiGate that does not learn sign-ins
@@ -46,7 +47,7 @@ the sign-in expires.
 |---|---|
 | Upload and download bytes per day, device, segment and person | Times of individual connections |
 | The account name, in lower case, as the FortiGate logged it | Passwords, groups, or anything read from Active Directory |
-| The last person named on each device, and when | — |
+| The last person named on each device known by its MAC address, and when | — |
 
 Names are compared without regard to case, so one account the FortiGate logs in
 capitals and in lower case is one person. Person rows are kept as long as the
