@@ -1,19 +1,25 @@
 # Changelog
 
-## Unreleased
+## v0.7.4 — 2026-12-07 — Usage by person, and accounting that keeps up on a busy site
 
 ### Upgrade
 
 - No dashboard migration. The accounting database gains a
   `person_daily` table on first start; nothing existing is rewritten. Upgrade
   in place with `install.sh --upgrade`; it restarts the management service and
-  rebuilds the accounting service and the console gateway.
+  rebuilds the accounting service and the console gateway. Collection (Alloy,
+  Loki, Prometheus) and Grafana keep running.
 - Names appear only for records received after the upgrade, and only when the
   FortiGate learns sign-ins (FSSO, for example Active Directory polling). A
   FortiGate that sends no names shows an empty People page with a note.
 - The accounting service's memory limit is 512 MiB. An installation still at the
   earlier 192 MiB gets it at the next Apply in the console, which recreates only
   the accounting service for it; a limit you set yourself is kept.
+- A configuration plan prepared before the upgrade is refused at Apply: prepare
+  it again.
+- Enter the mail password again after upgrading if an earlier release applied a
+  mail server change without a mail login, or rolled back an Apply that created
+  the alert secrets file (see the mail password entry under Fixed).
 
 ### Usage by person
 
@@ -257,6 +263,9 @@
   workflow writes, and refuses a project that already has volumes. It checked
   only `GITHUB_ACTIONS=true` and root, so the CI command copied onto a newly
   installed server could delete its stack's volumes.
+- The accounting equivalence and pruning tests skip their seeds in Africa/Cairo
+  or Europe/Berlin where Python has no IANA zone data, as on the Windows CI job,
+  and then skip their coverage checks. The other seeds still run there.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
 
