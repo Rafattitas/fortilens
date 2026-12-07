@@ -61,10 +61,10 @@ Who is using the Internet this minute. It refreshes every 10 seconds.
 - Under each total, the page shows how much of it comes from the listed devices.
 - **Line tiles** above the totals show each line's download and upload now,
   with a bar for how full each is when its speed is set in Settings → Network
-  Interfaces (amber from 70%, red and "Full" from 90%), and its devices and
-  sessions. Select a tile to see only that line: the devices on it, each rate
-  with a bar for its share of the line, and the SD-WAN rule. **All lines** shows
-  each device's total, with the lines it uses under its name.
+  Interfaces & WAN (amber from 70%, red and "Full" from 90%), and its devices
+  and sessions. Select a tile to see only that line: the devices on it, each
+  rate with a bar for its share of the line, and the SD-WAN rule. **All lines**
+  shows each device's total, with the lines it uses under its name.
 - A chosen line also offers **Who used *line* in the last 15 minutes**, from
   the logs. When the devices listed explain less than 70% of what the line's
   counter measured, the page says so first: the FortiGate's per-device

@@ -22,9 +22,9 @@
   it again.
 - Enter the mail password again in Settings → Alerts & Reports, then apply, if
   an earlier release applied a change of mail server while no mail login was
-  set, or undid the first Apply that changed anything in Alerts & Reports,
-  with Restore Previous Configuration or after that Apply failed. Until then
-  the stored password counts as entered for the mail server applied now.
+  set, or undid an Apply that changed Alerts & Reports or turned accounting
+  on, with Restore Previous Configuration or after that Apply failed. Until
+  then the stored password counts as entered for the mail server applied now.
 
 ### Usage by person
 
@@ -57,14 +57,15 @@
   records ran in one transaction, and no new batch was stored until it ended:
   about 3 minutes for an hour of old records on a busy test site, and 14 to
   22 minutes while the service caught up on a backlog. It now runs in steps of
-  at most 20,000 rows or about 10 seconds with a batch after each, continues
-  after a restart, and leaves the database as before; see
-  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). On the same site
-  an hour's cleanup now takes about 30 seconds in the evening and about
+  about 20,000 rows or 10 seconds with a batch after each, continues after a
+  restart, and leaves the database as before; see
+  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). A legacy-format
+  accounting database still prunes in one transaction. On the same site an
+  hour's cleanup now spends about 30 seconds pruning in the evening and about
   1.5 minutes (85 to 103 seconds) in the busy hours of a working day, and the
   hourly peak of the lag stays under a minute
   ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New metrics
-  show a cleanup under way and how long the last one took.
+  show a cleanup under way and how long the last one spent pruning.
 - **FortiGate offset after a failed batch.** A batch that recorded a new
   FortiGate UTC offset and then failed rolled the stored offset back but kept
   using the new one, so later records without an offset field could be counted
@@ -159,12 +160,12 @@
   and points at the field. It did nothing, for example on first setup with the
   FortiGate address still empty. A save the server refuses names the sections
   of the fields to review.
-- In a web-managed installation, sign-in counts only rejected attempts toward
-  its limit of 10 a minute per address. Successful ones counted too, so behind
-  a local proxy, where every browser has the same address, signing in often
+- The management console's sign-in counts only rejected attempts toward its
+  limit of 10 a minute per address. Successful ones counted too, so behind a
+  local proxy, where every browser has the same address, signing in often
   could lock everyone out for a minute. Checking a password no longer holds up
-  every signed-in request. The report sign-in of a command-line installation
-  (`--enable-portal`) still counts every attempt.
+  every signed-in request. The report gateway's own sign-in, the one
+  `--enable-portal` offers, still counts every attempt.
 - One session with more than 10,000 retained records, such as a camera or VPN
   connection logged every 2 minutes with ledger retention raised to 30 days,
   stopped all usage accounting: every batch was refused and read again. Such a
@@ -298,17 +299,17 @@ in v0.7.4.
 
 ### Who uses each line
 
-- **Live usage** opens with a tile per line: download and upload now, a bar for
-  how full each is against the speed set in Settings (amber from 70%, red and
-  "Full" from 90%), and its devices and sessions. Selecting a tile shows only
-  that line's devices, each rate with a bar for its share of the line, and the
-  SD-WAN rule. **All lines** shows each device's total and the lines it uses.
-  When the listed devices explain less than 70% of what the line's counter
-  measured, the page says so and offers the devices that used the line in the
-  last 15 minutes from the logs, which include sessions the FortiGate's live
-  estimates miss (network-processor offload, short bursts). Before, the page
-  showed only each device's total, so a full line and the devices filling it
-  had to be worked out from the logs.
+- **Live usage** opens with a tile per line: download and upload now, a bar
+  for how full each is against the speed set in Settings (amber from 70%,
+  red and "Full" from 90%), and its devices and sessions. Selecting a tile
+  shows only that line's devices, each rate with a bar for its share of the
+  line, and the SD-WAN rule. **All lines** shows each device's total and the
+  lines it uses. A chosen line offers the devices that used it in the last 15
+  minutes from the logs, which include sessions the FortiGate's live estimates
+  can miss (network-processor offload, short bursts). When the listed devices
+  explain less than 70% of what a busy line's counter measured, the page says
+  so first. Before, the page showed only each device's total, so a full line
+  and the devices filling it had to be worked out from the logs.
 - **Internet links** has **Usage per line**: what each line carried today,
   yesterday, in the last 7 days, this month or last month, from its own
   counters (all traffic, as the provider counts it), with each line's share and
@@ -574,9 +575,9 @@ in v0.7.4.
 - Each line's current session count, as the FortiGate counts it, appears in
   the Right now table and next to each line in Live usage. Lines in this period
   shows the average and peak count over the period.
-- Settings → Network Interfaces accepts each line's contracted speed. The page
-  then shows average and busy-time use of each line and warns when one is nearly
-  full. Without speeds the site configuration is unchanged.
+- Settings → Network Interfaces & WAN accepts each line's contracted
+  speed. The page then shows average and busy-time use of each line and warns
+  when one is nearly full. Without speeds the site configuration is unchanged.
 
 ### Overview
 

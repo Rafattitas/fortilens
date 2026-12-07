@@ -151,10 +151,10 @@ Every hour, and before the first batch after a restart, the accounting service
 removes the records that have left the ledger retention: those older than the
 processing checkpoint less the ledger retention, as much log time as it
 processed since the previous pass, about an hour in normal operation. A pass
-runs in steps of at most 20,000 rows or about 10 seconds, each its own
-transaction, and the service stores a batch after each step
-([pruning](../architecture/ACCOUNTING_ENGINE.md#pruning)). The time is checked
-between pieces of work, so a step can run slightly over. Processing lag
+runs in steps of about 20,000 rows or 10 seconds, each its own transaction,
+and the service stores a batch after each step
+([pruning](../architecture/ACCOUNTING_ENGINE.md#pruning)). Rows and time are
+checked between pieces of work, so a step can run over either. Processing lag
 therefore grows by one step at most, not by the whole pass, and the first batch
 after a restart waits for one step only.
 
