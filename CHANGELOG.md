@@ -4,22 +4,27 @@
 
 ### Upgrade
 
+- v0.7.3 was not published as a release of its own, so an upgrade from v0.7.2
+  also brings its changes: read its upgrade notes below as well.
 - No dashboard migration. The accounting database gains a
   `person_daily` table on first start; nothing existing is rewritten. Upgrade
   in place with `install.sh --upgrade`; it restarts the management service and
   rebuilds the accounting service and the console gateway. Collection (Alloy,
   Loki, Prometheus) and Grafana keep running.
-- Names appear only for records received after the upgrade, and only when the
-  FortiGate learns sign-ins (FSSO, for example Active Directory polling). A
-  FortiGate that sends no names shows an empty People page with a note.
+- Names appear only for records counted after the upgrade, including logs that
+  were still waiting to be counted, and only when the FortiGate learns sign-ins
+  (FSSO, for example Active Directory polling). A FortiGate that sends no
+  names shows an empty People page with a note.
 - The accounting service's memory limit is 512 MiB. An installation still at the
   earlier 192 MiB gets it at the next Apply in the console, which recreates only
   the accounting service for it; a limit you set yourself is kept.
 - A configuration plan prepared before the upgrade is refused at Apply: prepare
   it again.
-- Enter the mail password again after upgrading if an earlier release applied a
-  mail server change without a mail login, or rolled back an Apply that created
-  the alert secrets file (see the mail password entry under Fixed).
+- Enter the mail password again in Settings → Alerts & Reports, then apply, if
+  an earlier release applied a change of mail server while no mail login was
+  set, or undid the Apply that first turned on Telegram or email alerts, with
+  Restore Previous Configuration or after that Apply failed. Until then the
+  stored password counts as entered for the mail server applied now.
 
 ### Usage by person
 
@@ -52,13 +57,13 @@
   records ran in one transaction, and no new batch was stored until it ended:
   about 3 minutes for an hour of old records on a busy test site, and 14 to
   22 minutes while the service caught up on a backlog. It now runs in steps of
-  at most 10 seconds with a batch after each, continues after a restart, and
+  about 10 seconds with a batch after each, continues after a restart, and
   leaves the database as before; see
   [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). On the same site
-  an hour's cleanup now takes about 30 seconds in 9 steps, and the lag in
-  those hours stays at its usual peak of about 35 to 40 seconds
-  ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New metrics
-  show a cleanup under way and how long the last one took.
+  an hour's cleanup now takes about 30 seconds in the evening and 1.5 to
+  2 minutes on a busy working day, and the hourly peak of the lag stays under
+  a minute ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New
+  metrics show a cleanup under way and how long the last one took.
 - **FortiGate offset after a failed batch.** A batch that recorded a new
   FortiGate UTC offset and then failed rolled the stored offset back but kept
   using the new one, so later records without an offset field could be counted
@@ -113,10 +118,10 @@
 - After a failed Apply or a rollback, Settings show the draft as saved but not
   applied, and the configuration that runs as applied. Before, the draft was
   marked applied, and Check the draft asked to save the form again.
-- A saved FortiGate API token or mail password is sent only to the server it
-  was entered for, also by Test Connection, interface discovery, Check the
-  draft and test messages. After a rollback a draft could name another server
-  than the restored secret's, and these sent the secret there. After rolling
+- Test Connection, interface discovery, Check the draft and test messages
+  send a saved FortiGate API token or mail password only to the server it was
+  entered for, as Save already did. After a rollback a draft could name
+  another server than the restored secret's, and these sent the secret there. After rolling
   back a first install, whose files are kept, its secrets still work for the
   servers they were entered for, also when a later Apply is rolled back to
   those files. A rollback keeps an alert secrets file the undone Apply
@@ -138,7 +143,10 @@
   the earlier release gave it: the applied mail server, and after rolling
   back an earlier release's Apply, the server applied before it. Enter it
   again after upgrading if an earlier release applied a mail server change
-  without a mail login, or rolled back an Apply that created the file.
+  without a mail login, or rolled back an Apply that created the file. Not
+  changed: rolling back to a plan older than the latest can still leave a
+  later plan's mail password for the accounting service to send to the
+  restored mail server.
 - An Apply rewrites the accounting service's copy of the FortiGate API token
   when it differs from the exporter's, so both read the FortiGate with the
   same token; a matching copy is left alone and restarts nothing.
@@ -200,9 +208,10 @@
   installer now stops
   first and names the package, instead of failing later with "Required host
   operation failed: python3".
-- Diagnostics warn (`accounting_scope`) when, for an hour, logs come only from
-  another FortiGate serial number or VDOM, and name it. After a FortiGate
-  replacement or an HA failover to a unit with another serial, nothing was
+- Health and `setup.py doctor` warn (`accounting_scope`) when, for an hour,
+  logs come only from another FortiGate serial number or VDOM, and name it.
+  After a FortiGate replacement or an HA failover to a unit with another
+  serial, nothing was
   counted while every accounting check passed. `accounting_poll` names the
   engine's last error and fails when processing stopped at the accounting
   database limit; that showed only as "catching up".
@@ -268,6 +277,9 @@
   and then skip their coverage checks. The other seeds still run there.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
+
+Prepared but not published as a release of its own: these changes first ship
+in v0.7.4.
 
 ### Upgrade
 

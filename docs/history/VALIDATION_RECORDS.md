@@ -653,3 +653,28 @@ working day; the demo browser check, left to CI; and rolling back an older
 plan than the latest from the history, which can still leave a later plan's
 mail password for the accounting service to send to the restored mail server
 (it predates the branch and is not changed here).
+
+## Hourly prune on a busy working day, 2026-12-06
+
+Sunday 6 December was a working day with busy ingest, and the passes removed
+the busiest hours of the Thursday before (ledger retention is three days
+there), so this covers the busy ingest and heavy deletion that the records
+above left unverified. Read afterwards from the hourly maxima of the prune and
+lag metrics in Prometheus on the same test installation, still running
+`02d1e53` (rc.9). Prune time is the last pass's duration, so an hour's row can
+show the pass of the hour before.
+
+| Hours (UTC) | Prune time | Longest step | Lag peak per hour |
+|---|---|---|---|
+| 21:00 (5 Dec) to 07:00 | 24 to 35 s | 3.8 to 6.3 s | 0.59 to 0.61 min |
+| 07:00 to 17:00 | 85 to 103 s | 6.0 to 10.7 s | 0.62 to 0.75 min |
+| 17:00 to 21:00 | 11 to 40 s | 3.8 to 5.8 s | 0.60 to 0.66 min |
+
+The longest step went slightly over the 10-second budget once (10.7 s). The
+service logged no failed prune that day. It logged one failed poll,
+`accounting_poll_failed code=accounting_storage_unavailable`, at 11:27 UTC
+(and one more since rc.9, at 00:18 UTC on 5 December); the lag peak of that
+hour was 0.69 min, so the next polls went on.
+
+Not verified: what made those two polls fail; a pass over a backlog of several
+hours; and a step that fails on live traffic.

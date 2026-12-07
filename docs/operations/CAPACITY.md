@@ -169,6 +169,12 @@ first step can add its few seconds to a lag that is already near its
 30-second peak. The prunes in the hours before, still one transaction, had
 raised it to 1.6 to 2.4 minutes.
 
+On a busy working day on the same installation, with busy ingest while the
+passes removed the busiest hours of an earlier working day, each pass took
+85 to 103 seconds and its longest step 6 to 10.7 seconds; the hourly lag
+peak stayed at 0.62 to 0.75 minutes
+([record](../history/VALIDATION_RECORDS.md#hourly-prune-on-a-busy-working-day-2026-12-06)).
+
 `fortilens_accounting_prune_seconds` and
 `fortilens_accounting_prune_longest_step_seconds` give the last pass's total
 and longest step, and `fortilens_accounting_prune_pending` is 1 while a pass is

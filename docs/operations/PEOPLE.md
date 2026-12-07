@@ -74,5 +74,5 @@ Person totals are kept per day. **Today**, **Last 7 days**, **This month**,
 day in progress counts as "so far today". **Recent 5 minutes** is not available
 for people.
 
-Usage before the FortiGate first named someone has no name. Records received
+Usage before the FortiGate first named someone has no name. Records counted
 before this version have no name either.
