@@ -37,7 +37,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "portable"))
 import accounting as a
 from accounting_storage import FACT_FIELDS
-from test_accounting import CONFIG, INVENTORY
+from test_accounting import CONFIG, INVENTORY, zone_available
 
 NS = a.NS
 SOURCE = CONFIG["source_id"]
@@ -45,6 +45,9 @@ SOURCE = CONFIG["source_id"]
 START = a.timestamp_ns("2026-10-20T23:40:00Z")
 MACS = ("02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03")
 CAIRO = {**CONFIG, "accounting_timezone": "Africa/Cairo", "expected_devid": "FG-FIXTURE"}
+# Odd seeds count days in CAIRO. Without IANA data (Windows Python without the
+# tzdata package) the tests skip those seeds and the coverage checks after them.
+CAIRO_LOADS = zone_available(CAIRO["accounting_timezone"])
 WEBSITES = {**CONFIG, "accounting_websites": True}
 # The rows a batch holds, keyed as Store._row keys them.
 BATCH_TABLES = ("quality", "daily", "app_daily", "site_daily", "person_daily", "device_profile")
@@ -708,7 +711,11 @@ class StoreComparison:
 class DeriveSplitTests(unittest.TestCase):
     def test_resuming_from_the_end_state_equals_deriving_all_events(self):
         seen = set()
+        skipped = 0
         for seed in range(150):
+            if seed % 2 and not CAIRO_LOADS:
+                skipped += 1
+                continue
             rng = random.Random(seed)
             config = (CONFIG, CAIRO)[seed % 2]
             mode = ("all", "none", "mixed")[seed % 3]
@@ -772,6 +779,8 @@ class DeriveSplitTests(unittest.TestCase):
                     ):
                         if flag in second[0]["flags"]:
                             seen.add("resumed_" + flag)
+        if skipped:
+            self.skipTest("%d seeds need IANA timezone data (install tzdata)" % skipped)
         missing = {
             "session_restart_or_counter_reset",
             "repeated_close_observation",
@@ -814,7 +823,11 @@ class ClosedFormTests(unittest.TestCase):
 
     def test_closed_form_equals_taking_the_facts_out_and_adding_them_back(self):
         covered = collections.Counter()
+        skipped = 0
         for seed in range(80):
+            if seed % 2 and not CAIRO_LOADS:
+                skipped += 1
+                continue
             bench = Bench(seed)
             try:
                 with bench.batch() as state:
@@ -829,6 +842,8 @@ class ClosedFormTests(unittest.TestCase):
                         covered.update(self.cases(bench, name, facts, text, state))
             finally:
                 bench.close()
+        if skipped:
+            self.skipTest("%d seeds need IANA timezone data (install tzdata)" % skipped)
         # The generator reached each case the closed form distinguishes.
         for case in (
             "shared_row",
@@ -902,7 +917,11 @@ class ClosedFormTests(unittest.TestCase):
 
     def test_rejected_batches_are_the_documented_unsafe_kind_and_the_rest_replay_exactly(self):
         made, differing = collections.Counter(), collections.Counter()
+        skipped = 0
         for seed in range(1000, 1080):
+            if seed % 2 and not CAIRO_LOADS:
+                skipped += 1
+                continue
             bench = Bench(seed)
             rng = bench.rng
             try:
@@ -941,6 +960,8 @@ class ClosedFormTests(unittest.TestCase):
                             differing[kind] += differs
             finally:
                 bench.close()
+        if skipped:
+            self.skipTest("%d seeds need IANA timezone data (install tzdata)" % skipped)
         for kind in (*SAFE_KINDS, "missing", "records_below", "flag_below", "app_older"):
             self.assertTrue(made[kind], kind)
         # The precheck is not idle: these unsafe kinds really do replay differently.

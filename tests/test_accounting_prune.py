@@ -36,7 +36,7 @@ from test_accounting_incremental_random import (  # noqa: E402
     table_digests,
     tail_setting,
 )
-from test_accounting import CONFIG  # noqa: E402
+from test_accounting import CONFIG, zone_available  # noqa: E402
 
 SEEDS = int(os.environ.get("FORTILENS_PRUNE_SEEDS") or 12)
 
@@ -113,9 +113,12 @@ class PruneOracleTests(unittest.TestCase):
     def test_a_prune_in_steps_leaves_every_table_as_one_whole_prune(self):
         # Without the tail path only pruning can differ; with it, footprints a
         # pass keeps must also be right for the batches after it.
-        prunes = steps = 0
+        prunes = steps = skipped = 0
         for seed in range(SEEDS):
             options, plan = scenario(seed)
+            if not zone_available(options["zone"]):
+                skipped += 1
+                continue
             limits = {
                 **options["limits"],
                 "PRUNE_STEP_ROWS": 1 + seed % 4,
@@ -147,6 +150,8 @@ class PruneOracleTests(unittest.TestCase):
                             pair.close()
                         prunes += pair.prunes
                         steps += counted[1]
+        if skipped:
+            self.skipTest("%d seeds need IANA timezone data (install tzdata)" % skipped)
         if SEEDS >= 12:
             # Passes ran in many steps, not one each.
             self.assertGreater(prunes, 20)

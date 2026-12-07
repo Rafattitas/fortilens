@@ -50,6 +50,19 @@ INVENTORY = {
 }
 
 
+def zone_available(name):
+    """Whether accounting can load the zone `name` on this host.
+
+    Windows Python ships no IANA data unless the tzdata package is installed,
+    so tests skip the cases that need a zone such as Africa/Cairo there.
+    """
+    try:
+        a.tz(name)
+    except ValueError:
+        return False
+    return True
+
+
 def record(at="2026-10-20T12:00:00Z", **fields):
     return {
         "timestamp": at,

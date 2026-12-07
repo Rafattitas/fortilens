@@ -21,7 +21,9 @@ rows after each batch until the pass is done, in both stores. After every step
 no session the step changed may keep a footprint. ``tests/test_accounting_prune``
 checks the steps themselves against the earlier single-transaction prune.
 
-``FORTILENS_TAIL_SEEDS=N`` runs N seeds instead of the default 25. A failure
+``FORTILENS_TAIL_SEEDS=N`` runs N seeds instead of the default 25. Where Python
+has no IANA data (Windows without the tzdata package), seeds in Cairo or Berlin
+are skipped, and so are the checks that every path was taken. A failure
 names only the seed, the step, the table and short hashes, never stored rows.
 All devices, addresses, names and sites are synthetic.
 """
@@ -45,7 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "portable"))
 sys.path.insert(0, str(ROOT / "tests"))
 import accounting  # noqa: E402
-from test_accounting import CONFIG, INVENTORY  # noqa: E402
+from test_accounting import CONFIG, INVENTORY, zone_available  # noqa: E402
 
 NS = accounting.NS
 DAY = 86400 * NS
@@ -931,8 +933,12 @@ def count_ledger_calls(ledger, counts):
 class RandomizedEquivalenceTests(unittest.TestCase):
     def test_tail_path_leaves_every_table_as_full_derivation_does(self):
         totals, reasons = Counter(), Counter()
+        skipped = 0
         for seed in range(FIRST_SEED, FIRST_SEED + SEEDS):
             options, steps = scenario(seed)
+            if not zone_available(options["zone"]):
+                skipped += 1
+                continue
             for storage in options["storages"]:
                 with self.subTest(seed=seed, storage=storage):
                     derive = run_seed(self, seed, storage, options, steps)
@@ -942,6 +948,10 @@ class RandomizedEquivalenceTests(unittest.TestCase):
                     reasons.update(derive["fallback"])
         if os.environ.get("FORTILENS_TAIL_REPORT"):
             print("\ntail path: %s; fallbacks: %s" % (dict(totals), dict(reasons)), file=sys.stderr)
+        if skipped:
+            # A skipped seed may be the only one to take a path: only Cairo
+            # seeds hit the event limit (seed % 4 == 1 sets SESSION_EVENTS_LIMIT).
+            self.skipTest("%d seeds need IANA timezone data (install tzdata)" % skipped)
         if SEEDS < DEFAULT_SEEDS:
             return
         self.assertGreater(totals["tail"], 0)
