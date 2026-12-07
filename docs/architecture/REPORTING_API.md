@@ -127,8 +127,8 @@ Main response fields: `people` (each with `person`, `upload_bytes`,
 recorded Internet usage), `since_ns` (when a record first named someone),
 `first_day` and `last_day`.
 
-Device rows elsewhere carry the last person named on the device in
-`profile.person`, with `profile.person_ns`.
+Device rows elsewhere carry, for a device known by its MAC address, the last
+person named on it in `profile.person`, with `profile.person_ns`.
 
 ### `/api/live`
 

@@ -151,9 +151,10 @@ Every hour, and before the first batch after a restart, the accounting service
 removes the records that have left the ledger retention: those older than the
 processing checkpoint less the ledger retention, as much log time as it
 processed since the previous pass, about an hour in normal operation. A pass
-runs in steps of at most 20,000 rows or 10 seconds, each its own transaction,
+runs in steps of about 20,000 rows or 10 seconds, each its own transaction,
 and the service stores a batch after each step
-([pruning](../architecture/ACCOUNTING_ENGINE.md#pruning)). Processing lag
+([pruning](../architecture/ACCOUNTING_ENGINE.md#pruning)). Rows and time are
+checked between pieces of work, so a step can run over either. Processing lag
 therefore grows by one step at most, not by the whole pass, and the first batch
 after a restart waits for one step only.
 
@@ -168,6 +169,12 @@ apart, with 13 to 280 new records each. Processing lag peaked at 35 to
 first step can add its few seconds to a lag that is already near its
 30-second peak. The prunes in the hours before, still one transaction, had
 raised it to 1.6 to 2.4 minutes.
+
+On a busy working day on the same installation, with busy ingest while the
+passes removed the busiest hours of an earlier working day, the hourly maxima
+were 85 to 103 seconds of pruning per pass and 6 to 10.7 seconds for the
+longest step; the hourly lag peak stayed at 0.62 to 0.75 minutes
+([record](../history/VALIDATION_RECORDS.md#hourly-prune-on-a-busy-working-day-2026-12-06)).
 
 `fortilens_accounting_prune_seconds` and
 `fortilens_accounting_prune_longest_step_seconds` give the last pass's total
