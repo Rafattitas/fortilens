@@ -1,19 +1,30 @@
 # Changelog
 
-## Unreleased
+## v0.7.4 — 2026-12-07 — Usage by person, and accounting that keeps up on a busy site
 
 ### Upgrade
 
+- v0.7.3 was not published as a release of its own, so an upgrade from v0.7.2
+  also brings its changes: read its upgrade notes below as well.
 - No dashboard migration. The accounting database gains a
   `person_daily` table on first start; nothing existing is rewritten. Upgrade
   in place with `install.sh --upgrade`; it restarts the management service and
-  rebuilds the accounting service and the console gateway.
-- Names appear only for records received after the upgrade, and only when the
-  FortiGate learns sign-ins (FSSO, for example Active Directory polling). A
-  FortiGate that sends no names shows an empty People page with a note.
+  rebuilds the accounting service and the console gateway. Collection (Alloy,
+  Loki, Prometheus) and Grafana keep running.
+- Names appear only for records counted after the upgrade, including logs that
+  were still waiting to be counted, and only when the FortiGate learns sign-ins
+  (FSSO, for example Active Directory polling). A FortiGate that sends no
+  names shows an empty People page with a note.
 - The accounting service's memory limit is 512 MiB. An installation still at the
   earlier 192 MiB gets it at the next Apply in the console, which recreates only
   the accounting service for it; a limit you set yourself is kept.
+- A configuration plan prepared before the upgrade is refused at Apply: prepare
+  it again.
+- Enter the mail password again in Settings → Alerts & Reports, then apply, if
+  an earlier release applied a change of mail server while no mail login was
+  set, or undid an Apply that changed Alerts & Reports or turned accounting
+  on, with Restore Previous Configuration or after that Apply failed. Until
+  then the stored password counts as entered for the mail server applied now.
 
 ### Usage by person
 
@@ -26,7 +37,7 @@
   changes device identities or byte arithmetic, and person totals are the named
   part of device totals.
 - Devices, Live usage, Applications and Websites show the last person signed in
-  on a device beside it; device details show when.
+  beside each device known by its MAC address; device details show when.
 - New `/api/people`; device `profile` gains `person` and `person_ns`.
 - Guide: [usage by person](docs/operations/PEOPLE.md).
 
@@ -46,13 +57,15 @@
   records ran in one transaction, and no new batch was stored until it ended:
   about 3 minutes for an hour of old records on a busy test site, and 14 to
   22 minutes while the service caught up on a backlog. It now runs in steps of
-  at most 10 seconds with a batch after each, continues after a restart, and
-  leaves the database as before; see
-  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). On the same site
-  an hour's cleanup now takes about 30 seconds in 9 steps, and the lag in
-  those hours stays at its usual peak of about 35 to 40 seconds
+  about 20,000 rows or 10 seconds with a batch after each, continues after a
+  restart, and leaves the database as before; see
+  [pruning](docs/architecture/ACCOUNTING_ENGINE.md#pruning). A legacy-format
+  accounting database still prunes in one transaction. On the same site an
+  hour's cleanup now spends about 30 seconds pruning in the evening and about
+  1.5 minutes (85 to 103 seconds) in the busy hours of a working day, and the
+  hourly peak of the lag stays under a minute
   ([measurements](docs/operations/CAPACITY.md#hourly-pruning)). New metrics
-  show a cleanup under way and how long the last one took.
+  show a cleanup under way and how long the last one spent pruning.
 - **FortiGate offset after a failed batch.** A batch that recorded a new
   FortiGate UTC offset and then failed rolled the stored offset back but kept
   using the new one, so later records without an offset field could be counted
@@ -107,16 +120,17 @@
 - After a failed Apply or a rollback, Settings show the draft as saved but not
   applied, and the configuration that runs as applied. Before, the draft was
   marked applied, and Check the draft asked to save the form again.
-- A saved FortiGate API token or mail password is sent only to the server it
-  was entered for, also by Test Connection, interface discovery, Check the
-  draft and test messages. After a rollback a draft could name another server
-  than the restored secret's, and these sent the secret there. After rolling
-  back a first install, whose files are kept, its secrets still work for the
-  servers they were entered for, also when a later Apply is rolled back to
-  those files. A rollback keeps an alert secrets file the undone Apply
-  created; a mail password in it that was entered for another mail server
-  than the restored one must be entered again before it is sent, unless a
-  later rollback restores the server it was entered for. When a draft
+- Test Connection, interface discovery and test messages send a saved FortiGate
+  API token or mail password only to the server it was entered for, and Check
+  the draft refuses a plan that would send it elsewhere; v0.7.2 checked this
+  only when saving. After a rollback a draft could name another server than the
+  restored secret's, and these sent the secret there or prepared an Apply that
+  did. After rolling back a first install, whose files are kept, its secrets
+  still work for the servers they were entered for, also when a later Apply
+  is rolled back to those files. A rollback keeps an alert secrets file the
+  undone Apply created; a mail password in it that was entered for another
+  mail server than the restored one must be entered again before it is sent,
+  unless a later rollback restores the server it was entered for. When a draft
   without a mail login is applied, a mail password entered for another mail
   server is not kept: a typed one is discarded and a stored one removed, so a
   login added later does not send it to the new server. A rollback restores a
@@ -125,14 +139,16 @@
   entered for that Apply's mail server, not the applied one. A configuration
   plan prepared before upgrading to this release is refused at Apply: prepare
   it again. After a downgrade, once the earlier release has applied or rolled
-  back a configuration, the mail password must be entered again after
-  upgrading back. Rolling back an earlier release's Apply that created the
-  alert secrets file keeps the file, and its mail password must be entered
-  again. Until it is entered again, a stored mail password keeps the binding
-  the earlier release gave it: the applied mail server, and after rolling
-  back an earlier release's Apply, the server applied before it. Enter it
-  again after upgrading if an earlier release applied a mail server change
-  without a mail login, or rolled back an Apply that created the file.
+  back a configuration, the mail password must be entered again after upgrading
+  back. Rolling back an earlier release's Apply that created the alert secrets
+  file keeps the file, and its mail password must be entered again. Until
+  it is entered again, a stored mail password keeps the binding the earlier
+  release gave it: the applied mail server, and after rolling back an earlier
+  release's Apply, the server applied before it. Enter it again after upgrading
+  if an earlier release applied a mail server change without a mail login, or
+  rolled back an Apply that created the file. Not changed: rolling back to a
+  plan older than the latest can still leave a later plan's mail password for
+  the accounting service to send to the restored mail server.
 - An Apply rewrites the accounting service's copy of the FortiGate API token
   when it differs from the exporter's, so both read the FortiGate with the
   same token; a matching copy is left alone and restarts nothing.
@@ -144,10 +160,12 @@
   and points at the field. It did nothing, for example on first setup with the
   FortiGate address still empty. A save the server refuses names the sections
   of the fields to review.
-- Sign-in counts only rejected attempts toward its limit of 10 a minute per
-  address. Successful ones counted too, so behind a local proxy, where every
-  browser has the same address, signing in often could lock everyone out for a
-  minute. Checking a password no longer holds up every signed-in request.
+- The management console's sign-in counts only rejected attempts toward its
+  limit of 10 a minute per address. Successful ones counted too, so behind a
+  local proxy, where every browser has the same address, signing in often
+  could lock everyone out for a minute. Checking a password no longer holds up
+  every signed-in request. The report gateway's own sign-in, the one
+  `--enable-portal` offers, still counts every attempt.
 - One session with more than 10,000 retained records, such as a camera or VPN
   connection logged every 2 minutes with ledger retention raised to 30 days,
   stopped all usage accounting: every batch was refused and read again. Such a
@@ -191,15 +209,14 @@
   when Docker or Docker Compose is missing, and never lets apt remove a
   package. On a server with Docker's own `docker-ce`, apt could remove it to
   install `docker.io`, stopping every container. Without `python3-venv` the
-  installer now stops
-  first and names the package, instead of failing later with "Required host
-  operation failed: python3".
-- Diagnostics warn (`accounting_scope`) when, for an hour, logs come only from
-  another FortiGate serial number or VDOM, and name it. After a FortiGate
-  replacement or an HA failover to a unit with another serial, nothing was
-  counted while every accounting check passed. `accounting_poll` names the
-  engine's last error and fails when processing stopped at the accounting
-  database limit; that showed only as "catching up".
+  installer now stops first and names the package, instead of failing later
+  with "Required host operation failed: python3".
+- Health and `setup.py doctor` warn (`accounting_scope`) when, for an hour,
+  logs come only from another FortiGate serial number or VDOM, and name it.
+  After a FortiGate replacement or an HA failover to a unit with another
+  serial, nothing was counted while every accounting check passed.
+  `accounting_poll` names the engine's last error and fails when processing
+  stopped at the accounting database limit; that showed only as "catching up".
 - The online demo opens the **Firewall dashboard** when a link to it is
   opened or the page is reloaded on it. It reloaded endlessly. The console
   now reloads at most once to load a view opened directly; if the page that
@@ -217,8 +234,8 @@
 - Signing out of the reports stops Live usage and clears Applications,
   Websites, People, Live usage and the line usage on Internet links, with the
   chosen person, website or category, and every search box. Live usage kept
-  asking every 10 seconds without a sign-in, those pages kept their names and usage, and a request
-  still on its way could end the next sign-in.
+  asking every 10 seconds without a sign-in, those pages kept their names and
+  usage, and a request still on its way could end the next sign-in.
 - Keyboard focus stays on the same row, tile or button when Live usage
   refreshes and when a person, website, category or line is chosen. Focus
   dropped to the top of the page every 10 seconds, so keyboard and
@@ -257,8 +274,14 @@
   workflow writes, and refuses a project that already has volumes. It checked
   only `GITHUB_ACTIONS=true` and root, so the CI command copied onto a newly
   installed server could delete its stack's volumes.
+- The accounting equivalence and pruning tests skip their seeds in Africa/Cairo
+  or Europe/Berlin where Python has no IANA zone data, as on the Windows CI job,
+  and then skip their coverage checks. The other seeds still run there.
 
 ## v0.7.3 — 2026-11-25 — How much each line carries, who is on it and which SD-WAN rule put them there
+
+Prepared but not published as a release of its own: these changes first ship
+in v0.7.4.
 
 ### Upgrade
 
@@ -272,21 +295,21 @@
   address objects and address groups. Without that permission the pages say so
   and show everything else.
 - How full a line is shows only for lines whose speed is set in Settings →
-  Network Interfaces.
+  Network Interfaces & WAN.
 
 ### Who uses each line
 
-- **Live usage** opens with a tile per line: download and upload now, a bar for
-  how full each is against the speed set in Settings (amber from 70%, red and
-  "Full" from 90%), and its devices and sessions. Selecting a tile shows only
-  that line's devices, each rate with a bar for its share of the line, and the
-  SD-WAN rule. **All lines** shows each device's total and the lines it uses.
-  When the listed devices explain less than 70% of what the line's counter
-  measured, the page says so and offers the devices that used the line in the
-  last 15 minutes from the logs, which include sessions the FortiGate's live
-  estimates miss (network-processor offload, short bursts). Before, the page
-  showed only each device's total, so a full line and the devices filling it
-  had to be worked out from the logs.
+- **Live usage** opens with a tile per line: download and upload now, a bar
+  for how full each is against the speed set in Settings (amber from 70%,
+  red and "Full" from 90%), and its devices and sessions. Selecting a tile
+  shows only that line's devices, each rate with a bar for its share of the
+  line, and the SD-WAN rule. **All lines** shows each device's total and the
+  lines it uses. A chosen line offers the devices that used it in the last 15
+  minutes from the logs, which include sessions the FortiGate's live estimates
+  can miss (network-processor offload, short bursts). When the listed devices
+  explain less than 70% of what a busy line's counter measured, the page says
+  so first. Before, the page showed only each device's total, so a full line
+  and the devices filling it had to be worked out from the logs.
 - **Internet links** has **Usage per line**: what each line carried today,
   yesterday, in the last 7 days, this month or last month, from its own
   counters (all traffic, as the provider counts it), with each line's share and
@@ -300,13 +323,13 @@
   shown only for an incident.
 - Both, and the devices of an incident, name the SD-WAN rules that can carry
   each device's traffic, in the order the FortiGate checks them, for example
-  "engineering → uplink-b". They are matched on the device's address and MAC address
-  against the rules' source objects. A rule limited to some destinations, such
-  as Office 365, is listed before the rule that takes the rest. A source that
-  cannot be judged from an address, such as an FQDN object, is marked "maybe".
-  FortiLens reads the firewall address objects for this, read-only and at most
-  every 5 minutes; when the API token cannot read them, the pages say so and
-  show the rest.
+  "engineering → uplink-b". They are matched on the device's address and
+  MAC address against the rules' source objects. A rule limited to some
+  destinations, such as Office 365, is listed before the rule that takes the
+  rest. A source that cannot be judged from an address, such as an FQDN object,
+  is marked "maybe". FortiLens reads the firewall address objects for this,
+  read-only and at most every 5 minutes; when the API token cannot read them,
+  the pages say so and show the rest.
 
 ## v0.7.2 — 2026-11-25 — Loki gets a memory limit, failed alerts are sent again, and one Health page
 
@@ -552,9 +575,9 @@
 - Each line's current session count, as the FortiGate counts it, appears in
   the Right now table and next to each line in Live usage. Lines in this period
   shows the average and peak count over the period.
-- Settings → Network Interfaces accepts each line's contracted speed. The page
-  then shows average and busy-time use of each line and warns when one is nearly
-  full. Without speeds the site configuration is unchanged.
+- Settings → Network Interfaces & WAN accepts each line's contracted
+  speed. The page then shows average and busy-time use of each line and warns
+  when one is nearly full. Without speeds the site configuration is unchanged.
 
 ### Overview
 

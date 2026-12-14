@@ -59,17 +59,18 @@ closed form with the literal take-out-and-add-back for every summary table.
 
 ## Pruning
 
-Every hour, and before the first batch after a restart, the writer prunes what
-left the retention: ledger records, facts, deliveries and skipped records older
-than the checkpoint less the ledger retention (the floor), and summary rows
-older than theirs. An open session keeps its last record before the floor as a
-baseline anchor. A pass runs in steps (`Store.prune_step`), each its own
-transaction of at most `PRUNE_STEP_ROWS` (20,000) rows; the service also stops
-a step after 10 seconds and stores a batch before the next one. The first step
-raises `ledger_floor_ns` to the floor, so from then on reports refuse ranges
-before it and records older than it are rejected, as after a whole prune. Each
-step stores where it stopped (`prune_pass` in the state table), and a restart
-continues the pass.
+Every hour, and before the first batch after a restart, the writer prunes
+what left the retention: ledger records, facts, deliveries and skipped records
+older than the checkpoint less the ledger retention (the floor), and summary
+rows older than theirs. An open session keeps its last record before the floor
+as a baseline anchor. A pass runs in steps (`Store.prune_step`), each its own
+transaction of about `PRUNE_STEP_ROWS` (20,000) rows; the service also stops a
+step after about 10 seconds and stores a batch before the next one. Both limits
+are checked between pieces of work (one session, or one page), so a step can
+run over either. The first step raises `ledger_floor_ns` to the floor, so from
+then on reports refuse ranges before it and records older than it are rejected,
+as after a whole prune. Each step stores where it stopped (`prune_pass` in the
+state table), and a restart continues the pass.
 
 Sessions are pruned in the order of their first record before the floor, read
 through the event-time index from the previous pass's floor: every older record

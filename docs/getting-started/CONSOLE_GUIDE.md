@@ -61,10 +61,10 @@ Who is using the Internet this minute. It refreshes every 10 seconds.
 - Under each total, the page shows how much of it comes from the listed devices.
 - **Line tiles** above the totals show each line's download and upload now,
   with a bar for how full each is when its speed is set in Settings → Network
-  Interfaces (amber from 70%, red and "Full" from 90%), and its devices and
-  sessions. Select a tile to see only that line: the devices on it, each rate
-  with a bar for its share of the line, and the SD-WAN rule. **All lines** shows
-  each device's total, with the lines it uses under its name.
+  Interfaces & WAN (amber from 70%, red and "Full" from 90%), and its devices
+  and sessions. Select a tile to see only that line: the devices on it, each
+  rate with a bar for its share of the line, and the SD-WAN rule. **All lines**
+  shows each device's total, with the lines it uses under its name.
 - A chosen line also offers **Who used *line* in the last 15 minutes**, from
   the logs. When the devices listed explain less than 70% of what the line's
   counter measured, the page says so first: the FortiGate's per-device
@@ -105,8 +105,8 @@ days), then shows the current state under **Right now**.
   its share of sessions with their average and peak count over the period (the
   count right now is under Live usage), average rates, average loss, time spent losing 5% or
   more (the loss warning in Settings), down time, how full it is (when its
-  speed is set in Settings → Network Interfaces) and whether its health checks
-  agree. "Busy" is the use in the busiest 5% of intervals.
+  speed is set in Settings → Network Interfaces & WAN) and whether its health
+  checks agree. "Busy" is the use in the busiest 5% of intervals.
 - **When it happened** shows each line over the period: working, losing
   packets, down, or no evidence. A purple stripe under a line marks intervals
   where its health checks disagreed. Point at an interval to see its time and
@@ -191,7 +191,7 @@ history and the identity evidence behind its name.
 A device is identified by its MAC address when the FortiGate reports one. Names
 come from the FortiGate and are not authenticated user accounts. An IP or name
 change can split a device into several rows. When the FortiGate knows who signed
-in on a device, the last person is shown beside it.
+in on a device known by its MAC address, the last person is shown beside it.
 
 ### People
 
