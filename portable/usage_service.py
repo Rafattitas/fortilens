@@ -36,16 +36,59 @@ class ServiceError(ValueError):
 LOGGER = logging.getLogger(__name__)
 
 
-def log_failure(event, code=None, *, warning=True):
-    """Fixed event/canonical code only; diagnostics cannot replace a failure."""
+def log_failure(event, code=None, *, warning=True, detail=None, phase=None):
+    """Fixed event/canonical code only; diagnostics cannot replace a failure.
+
+    ``detail`` and ``phase`` must come from fixed vocabularies (see
+    ``storage_detail``), never from an exception message.
+    """
     try:
         method = LOGGER.warning if warning else LOGGER.error
-        if code is None:
-            method(event)
-        else:
-            method("%s code=%s", event, code)
+        message, args = "%s", [event]
+        if code is not None:
+            message += " code=%s"
+            args.append(code)
+        if phase is not None:
+            message += " phase=%s"
+            args.append(phase)
+        if detail is not None:
+            message += " detail=%s"
+            args.append(detail)
+        method(message, *args)
     except Exception:
         pass
+
+
+_SQLITE_CLASSES = frozenset(
+    {
+        "OperationalError",
+        "IntegrityError",
+        "DatabaseError",
+        "InterfaceError",
+        "ProgrammingError",
+        "InternalError",
+        "NotSupportedError",
+        "DataError",
+    }
+)
+
+
+def storage_detail(exc):
+    """The SQLite result name of a storage failure, e.g. ``SQLITE_BUSY``.
+
+    ``accounting_storage_unavailable`` covers every SQLite error, so the log
+    could not say whether the database was locked, full or failing. The
+    result name (Python 3.11+) and the exception class are canonical words;
+    the message is never used, since it can quote SQL or values.
+    """
+    if not isinstance(exc, sqlite3.Error):
+        return None
+    name = getattr(exc, "sqlite_errorname", None)
+    cls = type(exc).__name__
+    cls = cls if cls in _SQLITE_CLASSES else "Error"
+    if isinstance(name, str) and re.fullmatch(r"SQLITE_[A-Z_]{1,40}", name):
+        return name + "/" + cls
+    return cls
 
 
 ERROR_CODES = frozenset(
@@ -2273,7 +2316,7 @@ class Engine:
         pass_began, steps = 0, []
         while not self.stop.is_set():
             now = time.time()
-            caught_up = True
+            caught_up, phase = True, "metadata"
             try:
                 if now >= self.prune_due:
                     # Retention must keep running when ingestion stops at the
@@ -2290,7 +2333,9 @@ class Engine:
                             self.prune_seconds = round(sum(steps), 3)
                             self.prune_longest_step_seconds = round(max(steps), 3)
                     except Exception as exc:
-                        log_failure("accounting_prune_failed", safe_error(exc))
+                        log_failure(
+                            "accounting_prune_failed", safe_error(exc), detail=storage_detail(exc)
+                        )
                         # A failed step rolls back. A pass under way stays
                         # stored and pending, and continues from its last
                         # committed step. Retrying before every batch left
@@ -2306,13 +2351,18 @@ class Engine:
                 if now - last_metadata >= metadata_interval:
                     self.refresh_inventory()
                     last_metadata = now
+                phase = "poll"
                 caught_up = self.poll(now)
                 if caught_up and now - last_late >= LATE_SWEEP_SECONDS:
                     # Its own failure must not count as a failed poll.
                     try:
                         self.reconcile_late()
                     except Exception as exc:
-                        log_failure("accounting_late_sweep_failed", safe_error(exc))
+                        log_failure(
+                            "accounting_late_sweep_failed",
+                            safe_error(exc),
+                            detail=storage_detail(exc),
+                        )
                     last_late = now
                 if now - last_wan >= 60:
                     try:
@@ -2328,7 +2378,12 @@ class Engine:
                 self.last_poll_ok = False
                 self.last_error = safe_error(exc)
                 self.last_attempt = now
-                log_failure("accounting_poll_failed", self.last_error)
+                log_failure(
+                    "accounting_poll_failed",
+                    self.last_error,
+                    phase=phase,
+                    detail=storage_detail(exc),
+                )
                 try:
                     with self.lock, self.store.db:
                         self.store.set_state("last_failure_seconds", now)

@@ -217,6 +217,28 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertNotIn(PASSWORD.encode(), body)
 
+    def test_successful_sign_ins_do_not_use_up_the_attempt_limit(self):
+        good = '{"username":"admin","password":"' + PASSWORD + '"}'
+        for _ in range(15):
+            self.assertEqual(
+                self.request("/api/session", "POST", good, {"X-FortiLens-Request": "1"})[0], 200
+            )
+        for _ in range(10):
+            self.assertEqual(
+                self.request(
+                    "/api/session",
+                    "POST",
+                    '{"username":"admin","password":"wrong"}',
+                    {"X-FortiLens-Request": "1"},
+                )[0],
+                401,
+            )
+        # Rejected attempts still run out after ten, and a correct password
+        # does not get past the limit once it has.
+        self.assertEqual(
+            self.request("/api/session", "POST", good, {"X-FortiLens-Request": "1"})[0], 429
+        )
+
     def test_grafana_admin_or_editor_identity_is_refused_before_dashboard_access(self):
         self.login()
         self.viewer_role = "Editor"

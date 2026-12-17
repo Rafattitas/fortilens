@@ -188,6 +188,40 @@ class ServiceErrorTests(unittest.TestCase):
         self.assertIsNotNone(engine.last_attempt)
         self.assertNotIn(SECRET, "\n".join(logs.output))
         self.assertIn("accounting_failure_state_unavailable", "\n".join(logs.output))
+        poll = [line for line in logs.output if "accounting_poll_failed" in line][0]
+        self.assertIn("phase=poll", poll)
+        self.assertIn("detail=OperationalError", poll)
+
+    def test_storage_failures_name_the_sqlite_result_never_the_message(self):
+        busy = sqlite3.OperationalError(SECRET + " SELECT secret FROM t")
+        busy.sqlite_errorname = "SQLITE_BUSY"
+        forged = sqlite3.OperationalError(SECRET)
+        forged.sqlite_errorname = "SQLITE_BUSY " + SECRET
+        cases = [
+            (busy, "SQLITE_BUSY/OperationalError"),
+            (forged, "OperationalError"),
+            (sqlite3.InterfaceError(SECRET), "InterfaceError"),
+            (ValueError(SECRET), None),
+        ]
+        for exc, expected in cases:
+            with self.subTest(case=expected):
+                self.assertEqual(usage.storage_detail(exc), expected)
+        with self.assertLogs(usage.LOGGER, level="WARNING") as logs:
+            usage.log_failure(
+                "accounting_poll_failed",
+                "accounting_storage_unavailable",
+                phase="poll",
+                detail=usage.storage_detail(busy),
+            )
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:usage_service:accounting_poll_failed "
+                "code=accounting_storage_unavailable phase=poll "
+                "detail=SQLITE_BUSY/OperationalError"
+            ],
+        )
+        self.assertNotIn(SECRET, "\n".join(logs.output))
 
     def test_a_failed_prune_waits_before_it_is_tried_again(self):
         store = Mock(config=CONFIG, inventory={"interfaces": [{"name": "port1"}]})
