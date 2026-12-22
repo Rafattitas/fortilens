@@ -1129,7 +1129,10 @@ class Engine:
                 log_failure("accounting_inventory_state_unavailable")
 
     def used_bytes(self):
-        """Live pages plus WAL. Freed pages are reused, so they are not counted."""
+        """Live pages plus WAL. Freed pages are reused, so they are not counted.
+
+        Call with the lock held: this reads the writer's connection.
+        """
         db = self.store.db
         page = db.execute("PRAGMA page_size").fetchone()[0]
         live = (
@@ -1190,9 +1193,9 @@ class Engine:
             # stream without rescanning a whole raw-log day every poll. Under
             # load the overlap shrinks with the window so one read stays bounded.
             overlap = min(self.config.get("accounting_overlap_seconds", 30), step)
-            start = max(
-                self.store.state("scan_start_ns", 0), checkpoint - int(overlap * accounting.NS)
-            )
+            with self.lock:
+                floor = self.store.state("scan_start_ns", 0)
+            start = max(floor, checkpoint - int(overlap * accounting.NS))
             try:
                 records, budget = self.loki.read(start, target)
             except ServiceError as exc:
@@ -2342,12 +2345,14 @@ class Engine:
                         # almost no time to read new records, so wait a while
                         # after this attempt ended.
                         self.prune_due = time.time() + PRUNE_RETRY_SECONDS
-                metadata_interval = (
-                    3600
-                    if self.store.inventory.get("interfaces")
-                    and not self.store.state("inventory_error")
-                    else 60
-                )
+                # The alert thread reads the same connection. Two threads in it at
+                # once fail with SQLITE_MISUSE, or silently get each other's row,
+                # so even one small read takes the lock.
+                with self.lock:
+                    mapped = self.store.inventory.get("interfaces") and not self.store.state(
+                        "inventory_error"
+                    )
+                metadata_interval = 3600 if mapped else 60
                 if now - last_metadata >= metadata_interval:
                     self.refresh_inventory()
                     last_metadata = now

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Accounting no longer skips a batch now and then with
+  `accounting_storage_unavailable`. The accounting worker made two small reads
+  without the engine lock while the alert check, once a minute, used the same
+  database connection. The two could fail with SQLITE_MISUSE, which delayed
+  that batch by one poll interval, or silently get each other's value. Every use
+  of that connection now takes the lock.
+- The log says which part of a failed poll, prune or late sweep failed and
+  names the SQLite result, for example
+  `phase=poll detail=SQLITE_BUSY/OperationalError`. The error message itself is
+  still never logged.
+- The report gateway's own sign-in, the one `--enable-portal` offers, counts
+  only rejected attempts toward its limit of 10 a minute per address, as the
+  management console's does.
+
 ## v0.7.4 — 2026-12-07 — Usage by person, and accounting that keeps up on a busy site
 
 ### Upgrade
