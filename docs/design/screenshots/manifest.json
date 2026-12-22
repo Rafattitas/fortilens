@@ -4,13 +4,13 @@
   "fixture_time": "2026-11-05T12:00:00.000Z",
   "browser": "158.0.8127.18",
   "source_sha256": {
-    "tools/capture_screenshots.cjs": "3453082436028fa224d96bd4e3153dfc6b02f7d6da92a0662c5b56581c24cb51",
-    "demo/fixtures.js": "718b121d70554ed740330f418fc00689c8ca0cf3b4a1b39f612aadd8ae01d1f2",
-    "management/app.py": "b22378fdee8296aa95bbe00c78189ce6c94898889a3f2c6a6cd6de2f7a53f7c0",
-    "management/static/index.html": "e8c517f99287c1950d0e5cb4ee5635f8a3af9d082033bd97105a401699292942",
-    "management/static/app.js": "ebbd5e705de16527e2941147ad7d12dcf4497ba1d8a98238ab726a37fa451321",
+    "tools/capture_screenshots.cjs": "cf5f48c9eb54311528791335dc6af71e4fc615416e78835fe36563f933c85153",
+    "demo/fixtures.js": "d829086c14baeff8e5f0c71ac7de72f1fe032b903ff55270ed2ff5e144874afe",
+    "management/app.py": "5f870915aa4c8e285d1c597a77a5c6efb61617a142438588a9395da427736586",
+    "management/static/index.html": "1812b3e32d14dcf72cd511cad151db573703d81347e263ea427afbec72eabfc6",
+    "management/static/app.js": "ecbad0f8abcecd32179de993e6dd2454c5a6c8b89394903a10ef2ea9c1a34898",
     "management/static/app.css": "5ca28b59c311c883acc11c842d4c8c6e03ec71e37816d64b6663f205a4a1be27",
-    "portable/reporting.html": "ab53530c0c551c347cff1bbb564d54297fe9467796db3fd888bfa707b90d7fcb",
+    "portable/reporting.html": "d78ccbcc4245c114a719a08812ae448bafc13a1caf527b2b801c61d866af767d",
     "management/static/fonts/IBMPlexSans-Light-Latin1.woff2": "a21e7db1965d4c7af07213226fb11ccd2f61a87a0045ce1fed7cd22918431144",
     "management/static/fonts/IBMPlexSans-Medium-Latin1.woff2": "b5610af04d0d4b5a14a621d96d974b993e945a065db1a8861918f69ef9321934",
     "management/static/fonts/IBMPlexSans-Regular-Latin1.woff2": "b5ad7bd39f996144915f0ad9849a90183b27d8c28ad97ed98af5b1bebc51f6b1",
@@ -19,7 +19,7 @@
   "screenshots": [
     {
       "file": "docs/design/screenshots/01-overview-dark.png",
-      "sha256": "a417666a39e9763ad4d1b13c0f7ad203f60b91cede96fbe43accbe0dc6017c3d",
+      "sha256": "013f1846bccb140ec782a244256c630924f8c5aca61cfc77872b1903788792aa",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -35,7 +35,7 @@
     },
     {
       "file": "docs/design/screenshots/02-overview-light.png",
-      "sha256": "fdc75781cf863e8b88a65c0f49fde3fd2de591e5d2b0eadcab1c1762cec4a04b",
+      "sha256": "85da863757890bceae7e95d6c1a32d6df54ce59ae1682ee87da7404bf61767ee",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -51,7 +51,7 @@
     },
     {
       "file": "docs/design/screenshots/03-overview-degraded.png",
-      "sha256": "32f389d1af3908b716879300260e5a2314c02f3794e7f76e2910a5f952e8183b",
+      "sha256": "69146454fc2a4892445f0344f4cff2c8745730d66e596bdf26afbfbc9d3a5b03",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -67,7 +67,7 @@
     },
     {
       "file": "docs/design/screenshots/04-usage-docked.png",
-      "sha256": "1dacc27a1445e3523fcc514d4340a89f09a362f6e6785592c7454fc0c2995144",
+      "sha256": "2db4ec2cbedb3e9192fb709d22b1dadb49a43ac3d5e2145259118010fdb145e5",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -83,7 +83,7 @@
     },
     {
       "file": "docs/design/screenshots/05-reports.png",
-      "sha256": "e8937be6e57ccf6b78786237b40735cc30936eb4441415b7330a4b3a69e05079",
+      "sha256": "328b1387d64adb657d9f6066a13e017e081c0b45d52d0c8922b79c4f151eb10e",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -99,7 +99,7 @@
     },
     {
       "file": "docs/design/screenshots/06-evidence.png",
-      "sha256": "8ea3030200c88e1af4572daf33236e305fb5b5f801b03f5affb8e8168ee6d207",
+      "sha256": "45cf50c96ba0bd6a33fb71fa75606debefe17d12a6a06c72eb8c7f7fbf71b6e3",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -115,7 +115,7 @@
     },
     {
       "file": "docs/design/screenshots/07-internet.png",
-      "sha256": "e0af1984b6c3963dfa3de9e6754d70fbedf10c200f95dc42c222c9f02fdc1260",
+      "sha256": "4ceaf14a4c8f7853987678e539ef57333cc23b961185ebe0be9f2aa9ebacb29d",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -131,7 +131,7 @@
     },
     {
       "file": "docs/design/screenshots/08-health.png",
-      "sha256": "cf22c0a811e43fe7de70db85bbb6f18267d0c5b6c9ebb5566a380e962601b856",
+      "sha256": "b8cd61ff54adb430f7dc9c1799e1c7e6c09631f3d204d8b3a99c08024268b271",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -147,7 +147,7 @@
     },
     {
       "file": "docs/design/screenshots/09-health-checks.png",
-      "sha256": "3f252c64c003e85631c242871b03773bfea57b5e8acdcc64390d3fd5deeaf68e",
+      "sha256": "cd45bd1b4573894a945eade93c26b99872d1854e611fa95997eba64d8ebcec1c",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -163,7 +163,7 @@
     },
     {
       "file": "docs/design/screenshots/10-settings.png",
-      "sha256": "d616033876b113738de97e532ff8167c8ce5cd8781399e26d760a9c167a49d59",
+      "sha256": "228832f2cc084cb378bc38d7c9428fcae1342be07543c907bbbca1c9a00c66b3",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -243,7 +243,7 @@
     },
     {
       "file": "docs/design/screenshots/16-applications.png",
-      "sha256": "ad514eaf3450d7c9cead5f963a0625dd813e1243d01629104276674303899586",
+      "sha256": "2425ff026f7c7bc294c3e9e59622cc50498ebd877b70a1f9c2fd9adc961def3a",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -259,7 +259,7 @@
     },
     {
       "file": "docs/design/screenshots/17-live.png",
-      "sha256": "742838cc25942a782116755303907c4377fc74a2efa5cbae958959b75f9793af",
+      "sha256": "a3325762281c08c2f4aa09d295c0daaa3e4c4c0a7d511d52a7648c0ddcefb52d",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -275,7 +275,7 @@
     },
     {
       "file": "docs/design/screenshots/18-websites.png",
-      "sha256": "9d182d89e787ff3b35fa877e643afdc2adee5c95bc431bd1a189eaebdb194304",
+      "sha256": "371aec3d02b1efb8f5d763fda397cd2ec0716e721504480fb9f0caaf984d495b",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -291,7 +291,7 @@
     },
     {
       "file": "docs/design/screenshots/19-alerts.png",
-      "sha256": "dc1f152d97cafb65dcdced79a90ab21d1840659c66eb76c125d1aef29ca1fbfb",
+      "sha256": "b0edc432c356a50479f38f609d2c5deb79a3bb422d86b5d36b25e6888e532aed",
       "viewport": {
         "width": 1600,
         "height": 1050
@@ -307,12 +307,28 @@
     },
     {
       "file": "docs/design/screenshots/20-alert-settings.png",
-      "sha256": "67f7e8496d9d7dd92802f884cf2b8f4937419089a17d8f757c2ad99e1b258002",
+      "sha256": "e654ac0adc9113fa83f7625caf758e6d2c5a25e665744c72995f40267427df78",
       "viewport": {
         "width": 1600,
         "height": 1050
       },
       "page": "settings",
+      "theme": "dark",
+      "auth": "signed-in",
+      "inspector": false,
+      "degraded": false,
+      "synthetic": true,
+      "browserErrors": [],
+      "externalRequests": []
+    },
+    {
+      "file": "docs/design/screenshots/21-people.png",
+      "sha256": "0d1a9d6a50273786e641806c3a1ca2579504826e4775e6637b3e614ebf4dbbd3",
+      "viewport": {
+        "width": 1600,
+        "height": 1050
+      },
+      "page": "people",
       "theme": "dark",
       "auth": "signed-in",
       "inspector": false,

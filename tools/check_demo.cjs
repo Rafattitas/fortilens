@@ -17,6 +17,9 @@ const shots = path.join(root, 'qa-private', 'demo');
 const prefix = '/fortilens/';
 const types = {'.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2'};
 const missing = [];
+const explained = new Set();
+const headings = new Set(fs.readFileSync(path.join(root, 'docs/getting-started/CONSOLE_GUIDE.md'), 'utf8').split('\n')
+  .filter(line => /^#+ /.test(line)).map(line => line.replace(/^#+ /, '').toLowerCase().replace(/[^a-z0-9 -]/g, '').replaceAll(' ', '-')));
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   let relative = url.pathname.startsWith(prefix) ? decodeURIComponent(url.pathname.slice(prefix.length)) : null;
@@ -66,9 +69,32 @@ const pages = [
         } else if (name === 'home') await page.waitForFunction(() => !document.getElementById('home-refresh').disabled);
         else if (name === 'diagnostics') await page.locator('#diagnostic-checks .diagnostic').first().waitFor();
         else if (name === 'alerts') await page.locator('#alerts-history tr').first().waitFor();
+        // The label explains the open page, and its guide link names a real heading.
+        const told = await page.locator('#demo-label p').innerText();
+        const guide = await page.locator('#demo-label p a').getAttribute('href');
+        assert.ok(told.length > 40 && !explained.has(theme + told), 'No own explanation for ' + name);
+        explained.add(theme + told);
+        assert.ok(headings.has(guide.split('#')[1]), 'Unknown guide section for ' + name);
         await page.waitForTimeout(150);
         if (theme === 'dark') await page.screenshot({path: path.join(shots, name + '.png')});
         results.push(theme + ':' + name);
+      }
+      // Every period has its own dates, and a longer one never shows less.
+      for (const [name, total] of [['people', '#people-stats'], ['websites', '#sites-stats']]) {
+        await page.evaluate(target => {location.hash = target;}, name);
+        const frame = page.frameLocator('#console-frame');
+        let last = 0;
+        for (const period of ['today', 'week', 'year']) {
+          await frame.locator(`[data-period="${period}"]`).click();
+          await frame.locator(`[data-period="${period}"].selected`).waitFor();
+          await page.waitForTimeout(300);
+          const range = await frame.locator('#range-label').innerText();
+          assert.equal(range.includes('→'), period !== 'today', `${name} ${period} shows ${range}`);
+          const [, amount, unit] = (await frame.locator(total).innerText()).match(/([\d.,]+)\s*(KB|MB|GB|TB)/);
+          const bytes = Number(amount.replaceAll(',', '')) * {KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12}[unit];
+          assert.ok(bytes >= last, `${name} ${period} shows less than a shorter period`);
+          last = bytes;
+        }
       }
       // Writes are refused with an explanation instead of failing silently.
       const refused = await page.evaluate(async () => (await fetch('api/configuration/prepare', {method: 'POST', body: '{}'})).json());
