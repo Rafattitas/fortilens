@@ -87,7 +87,7 @@ write('grafana.html', `<!doctype html>
 <script>try{const t=localStorage.getItem('fortilens.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch{}</script></head>
 <body><h1>Firewall dashboard</h1>
 <p>In an installation, this page embeds the native Grafana dashboard that FortiLens provisions: WAN latency, jitter and packet loss, interface traffic, SD-WAN health and firewall logs from your FortiGate.</p>
-<p>Grafana needs a running server, so it is not part of this online demo. See <a href="https://github.com/Rafattitas/fortilens#readme" target="_top" rel="noopener">the README</a> for screenshots and installation.</p>
+<p>Grafana needs a running server, so it is not part of this online demo. See <a href="https://github.com/Rafattitas/fortilens/blob/main/docs/getting-started/CONSOLE_GUIDE.md#firewall-dashboard" target="_top" rel="noopener">the console guide</a> for what it shows, and <a href="https://github.com/Rafattitas/fortilens#install" target="_top" rel="noopener">the README</a> to install FortiLens.</p>
 </body></html>
 `);
 copy('demo/fixtures.js', 'demo/fixtures.js');

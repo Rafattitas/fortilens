@@ -681,3 +681,21 @@ hour was 0.69 min, so the next polls went on.
 
 Not verified: what made those two polls fail; a pass over a backlog of several
 hours; and a step that fails on live traffic.
+
+## What made the accounting polls fail, 2026-12-22
+
+The two failed polls recorded above were part of a pattern: 27 on the same test
+installation from 5 to 17 December. A build that also logs the SQLite result ran
+there from 17 December, 22:52 UTC. All ten failures it logged by 22 December
+read `phase=metadata detail=SQLITE_MISUSE/InterfaceError`.
+
+The accounting worker read one state value without the engine lock while the
+alert thread used the same connection. In an isolated container (Python 3.12.16,
+SQLite 3.46.1), two threads reading that table over one connection, one of them
+without the lock, gave in 8 seconds 4,022 such errors and 50,579 reads that
+returned the other thread's row without any error. With both under the lock,
+325,623 reads were all correct. `tests/test_store_lock.py` fails on the earlier
+code, with the same log line, and passes with the fix.
+
+Not verified: whether a wrong value was ever read on the installation. It would
+leave no trace in the log.

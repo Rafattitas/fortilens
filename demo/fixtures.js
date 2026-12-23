@@ -58,6 +58,27 @@
       download_bytes: Math.round(sum(rows, 'download_bytes') * (monthly ? [3, 3.6, 2.7, 4, 3.8, 4][i] : .6 + i * .1)),
       pending_upload_bytes: 0, pending_download_bytes: 0,
     }));
+    // The dates of the chosen period, and how much of a day's usage it holds. The
+    // amounts above are one day; each earlier day adds a little less than today.
+    function span(url) {
+      const period = url.searchParams.get('period') || 'today', today = new Date(startOfDay * 1000);
+      let start = {recent: seconds - 300, week: startOfDay - 6 * day, month: Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1) / 1000,
+        year: Date.UTC(today.getUTCFullYear(), 0, 1) / 1000}[period] || startOfDay, end = seconds;
+      if (period === 'custom') {
+        const from = Date.parse(url.searchParams.get('start')) / 1000, to = Date.parse(url.searchParams.get('end')) / 1000;
+        if (from < to) [start, end] = [from, Math.min(to, seconds)];
+      }
+      const days = period === 'recent' ? .004 : period === 'custom' ? Math.max(.004, (end - start) / day * .9) : 1 + (startOfDay - start) / day * .85;
+      return {start, end, days, dates: {start_utc: iso(start), end_utc: iso(end), first_day: dateOf(start), last_day: dateOf(end - 1)}};
+    }
+    // Every byte figure of one answer times the period's days; histories keep their own days.
+    function scaled(value, days, key = '') {
+      if (typeof value === 'number') return key.endsWith('_bytes') ? Math.round(value * days) : value;
+      if (!value || typeof value !== 'object' || key.endsWith('_history')) return value;
+      if (Array.isArray(value)) return value.map(item => scaled(item, days));
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, scaled(item, days, name)]));
+    }
+    const forPeriod = (url, answer) => {const {days, dates} = span(url); return {...scaled(answer, days), ...dates};};
     function report(url, device = false, degraded = false) {
       const selected = device ? devices.filter(d => d.device_id === url.searchParams.get('device')) : devices;
       const rows = selected.length ? selected : devices.slice(0, 1);
@@ -77,8 +98,7 @@
           replay_candidates: 0, loki_timestamps_at_receipt: true},
         observed_endpoint_identities: rows.length, unverified_endpoint_identities: rows.filter(d => d.identity_kind !== 'MAC').length,
         status: 'RECORDED_ONLY', timezone: 'UTC',
-        start_utc: url.searchParams.get('period') === 'week' ? iso(seconds - 7 * day) : iso(startOfDay),
-        end_utc: iso(seconds), daily_history: history(rows, 5), monthly_history: history(rows, 6, true)};
+        daily_history: history(rows, 5), monthly_history: history(rows, 6, true)};
     }
     // Generic Application Control labels; examples, not observed traffic.
     const appDefinitions = [
@@ -97,7 +117,7 @@
       const categories = [...new Set(rows.map(x => x.category))].map(category => {const group = rows.filter(x => x.category === category);
         return {category, apps: group.length, devices: Math.max(...group.map(x => x.devices)), download_bytes: sum(group, 'download_bytes'), upload_bytes: sum(group, 'upload_bytes'), total_bytes: sum(group, 'total_bytes')};}).sort((a, b) => b.total_bytes - a.total_bytes);
       const genai = rows.find(x => x.category === 'GenAI');
-      return {start_utc: iso(startOfDay), end_utc: iso(seconds), boundary: '[start,end)', timezone: 'UTC',
+      return {boundary: '[start,end)', timezone: 'UTC',
         applications: rows, categories, devices: [], totals: {upload_bytes: sum(rows, 'upload_bytes'), download_bytes: sum(rows, 'download_bytes'), pending_upload_bytes: 0, pending_download_bytes: 0},
         summary: {total_bytes: total, applications: rows.length, top_application: 'Microsoft Teams', identified_bytes: total - generic - unidentified, unidentified_bytes: unidentified, generic_bytes: generic, genai_bytes: genai.total_bytes, genai_devices: genai.devices},
         unidentified_bytes: unidentified, untracked: null, tracking_started_ns: (seconds - 30 * day) * 1e9, applications_since: dateOf(seconds - 30 * day),
@@ -163,10 +183,10 @@
       const share = [0.46, 0.21, 0.14, 0.09, 0.06, 0.04];
       const rows = selected ? devices.slice(0, 6).map((d, i) => ({device_id: d.device_id, hostname: d.hostname, ip: d.ip, mac: d.mac, identity_kind: 'MAC', vlans: d.vlans, profile: null,
         download_bytes: Math.round(9.6e9 * share[i]), upload_bytes: Math.round(0.42e9 * share[i]), total_bytes: Math.round(10.02e9 * share[i]), records: 40})) : [];
-      return {start_utc: new Date((seconds - 6 * day) * 1000).toISOString(), end_utc: new Date(now).toISOString(), first_day: dateOf(seconds - 6 * day), last_day: dateOf(seconds), timezone: 'UTC',
+      return {timezone: 'UTC',
         enabled: true, since_ns: (seconds - 40 * day) * 1e9, retention_days: 90, site: selected || null, sites, devices: rows, truncated: false,
         summary: {total_bytes: total, sites: sites.length, top_site: sites[0].site, internet_bytes: Math.round(total / 0.82), coverage: 0.82},
-        note: 'Synthetic website rows.', period: url.searchParams.get('period') || 'week'};
+        note: 'Synthetic website rows.', period: url.searchParams.get('period') || 'today'};
     }
     // Invented account names only; one person selected.
     function people(url) {
@@ -177,10 +197,10 @@
       const rowsFor = owner ? owner[1].map((n, i) => {const d = devices[n], part = i ? 0.3 : 0.7; return {device_id: d.device_id, hostname: d.hostname, ip: d.ip, mac: d.mac, identity_kind: d.identity_kind, vlans: d.vlans, profile: {person: selected, person_ns: (seconds - 900) * 1e9, vendor: 'Example', os: 'Windows', type: 'Computer'},
         download_bytes: Math.round(owner[2] * 0.88e9 * part), upload_bytes: Math.round(owner[2] * 0.12e9 * part), total_bytes: Math.round(owner[2] * 1e9 * part), records: 80, last_event_ns: (seconds - 900) * 1e9};}) : [];
       const total = sum(rows, 'total_bytes');
-      return {start_utc: new Date((seconds - 6 * day) * 1000).toISOString(), end_utc: new Date(now).toISOString(), first_day: dateOf(seconds - 6 * day), last_day: dateOf(seconds), timezone: 'UTC',
+      return {timezone: 'UTC',
         since_ns: (seconds - 20 * day) * 1e9, person: selected || null, people: rows, devices: rowsFor, truncated: false,
         summary: {total_bytes: total, people: rows.length, top_person: rows[0].person, devices: 6, internet_bytes: Math.round(total / 0.71), coverage: 0.71},
-        note: 'Synthetic people rows.', period: url.searchParams.get('period') || 'week'};
+        note: 'Synthetic people rows.', period: url.searchParams.get('period') || 'today'};
     }
     const inventory = () => ({schema_version: 1, collected_at: new Date(now - 600000).toISOString(), interfaces: [
       ...vlans.filter(v => v.vlan_id).map(v => ({name: v.interface, vdom: 'root', type: 'vlan', vlan_id: v.vlan_id, parent: 'internal', role: 'lan'})),
@@ -347,19 +367,19 @@
       const routes = {
         '/api/session': () => ({authenticated: true}),
         '/api/portal': () => ({enabled: true}),
-        '/api/report': () => report(url, false, degraded),
-        '/api/device': () => report(url, true, degraded),
+        '/api/report': () => forPeriod(url, report(url, false, degraded)),
+        '/api/device': () => forPeriod(url, report(url, true, degraded)),
         '/api/wan': () => wan(degraded),
         '/api/wan/insights': () => wanInsights(url, degraded),
         '/api/wan/volume': () => volume(url),
         '/api/wan/incident': () => ({available: true, complete: true, interface: url.searchParams.get('interface'), speed: url.searchParams.get('interface') === 'uplink-a' ? {down_mbps: 100, up_mbps: 20} : null, sdwan: {status: 'OBSERVED'}, start: Number(url.searchParams.get('start')), end: Number(url.searchParams.get('end')), scanned_until: Number(url.searchParams.get('end')), ledger_days: 8, device_count: 14, upload_bytes: 0.6 * GiB, download_bytes: 3.1 * GiB,
           devices: [['design-ws-01', 'design', 1.4, 0.21], ['finance-lt-07', 'finance', 0.62, 0.08], ['meeting-room-tv', 'guest-wifi', 0.41, 0.02]].map(([hostname, vlan, down, up], i) => ({device_id: String(i + 1).repeat(64), hostname, ip: '192.0.2.' + (20 + i), mac: '', vlan, download_bytes: down * GiB, upload_bytes: up * GiB, records: 40 - i * 9,
             sdwan: {rules: [{order: 2, name: 'everyone-else', mode: 'manual', lines: ['uplink-a'], all_traffic: true, certain: true}], settled: true}}))}),
-        '/api/applications': () => applications(url),
+        '/api/applications': () => forPeriod(url, applications(url)),
         '/api/inventory': () => inventory(),
         '/api/live': () => live(jitter),
-        '/api/websites': () => websites(url),
-        '/api/people': () => people(url),
+        '/api/websites': () => forPeriod(url, websites(url)),
+        '/api/people': () => forPeriod(url, people(url)),
       };
       return routes[p] ? {status: 200, payload: routes[p]()} : null;
     }
