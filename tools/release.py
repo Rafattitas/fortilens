@@ -197,6 +197,7 @@ PUBLIC_FILES = (
     "tests/test_service_errors.py",
     "tests/test_storage_projection.py",
     "tests/test_storage_runtime.py",
+    "tests/test_store_lock.py",
     "tests/test_syslog_receiver.py",
     "tests/test_upgrade.py",
     "tests/test_usage_quality.py",
