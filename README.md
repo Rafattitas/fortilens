@@ -37,7 +37,9 @@ your own server, with your own credentials and data.
 | Your question | Where to look |
 |---|---|
 | Are my Internet links healthy, and were they healthy earlier? | **Overview** and **Internet links** show SLA state, latency, jitter, packet loss, physical state and observed history. |
+| How much did each line carry, and who used it? | **Internet links** shows each line's download and upload per hour or day from its own counters, and the devices whose recorded traffic left through it. |
 | Which device used the most, in which direction? | **Devices** searches endpoints and opens each device's daily and monthly history. |
+| Which person used the most, and on which devices? | **People** groups recorded usage by the person signed in on each device, when the FortiGate knows the name, for example from Active Directory. See [usage by person](docs/operations/PEOPLE.md). |
 | How much did each VLAN use? | **Segments** compares exact VLAN and interface mappings, and names VLANs with no received records. |
 | Which applications used the Internet, and which devices used them? | **Applications** groups recorded usage by FortiGate Application Control label and category, with GenAI and risk filters. |
 | Which websites used the Internet, and which devices visited them? | **Websites** (opt-in, off by default) groups recorded usage by site name from FortiGate Application Control and Web Filter logs, kept up to 90 days. See [website usage](docs/operations/WEBSITES.md). |
@@ -52,11 +54,15 @@ Usage figures come from received accounting records. Missing records never becom
 zero traffic or a confirmed outage, and totals are not complete billing figures.
 
 <details>
-<summary>See Live usage, Applications, Devices, Reports, Internet links and Alerts screenshots</summary>
+<summary>See Live usage, People, Applications, Devices, Reports, Internet links and Alerts screenshots</summary>
 
 ![Live usage showing current download and upload per device, application, segment and link](docs/design/screenshots/17-live.png)
 
 *Live usage: who is using the Internet right now, from FortiGate realtime sessions and WAN interface counters. Shipped UI with synthetic fixtures.*
+
+![People showing usage by the person signed in on each device, with one person's devices](docs/design/screenshots/21-people.png)
+
+*People: recorded usage by person and the devices each one used, with the share of usage that names a person. Shipped UI with synthetic fixtures.*
 
 ![Applications showing labelled usage, the largest named applications and filters](docs/design/screenshots/16-applications.png)
 
@@ -86,7 +92,8 @@ themes and narrow layouts.
 ## Is it a good fit?
 
 **Good fit:** you run one FortiGate per installation, have a Linux server for it, and
-want link health and device or VLAN usage without sending data to a third party.
+want link health and usage by device, person or VLAN without sending data to a third
+party.
 
 **Not a fit today:**
 
@@ -221,7 +228,7 @@ and [management architecture](docs/architecture/MANAGEMENT_ARCHITECTURE.md).
 ## Also included
 
 - [Compact accounting storage](docs/architecture/COMPACT_ACCOUNTING.md): new databases use compact storage; existing ones can be converted as a verified offline copy, never automatically.
-- [Alerts](docs/operations/ALERTS.md): line down, slow or starved lines, stopped logs and more, sent to Telegram or email.
+- [Console guide](docs/getting-started/CONSOLE_GUIDE.md): what each page shows, where its numbers come from, and what to open when someone says the Internet is slow.
 - [Optional alert candidates](docs/operations/OPTIONAL_ALERTS.md): paused WAN, performance and collection rules that leave existing notifications alone.
 - [Read-only diagnostics](docs/operations/TROUBLESHOOTING.md): tell failed collection, old samples, missing logs and authentication problems apart.
 - [Upgrades from v0.1.0](docs/operations/UPGRADE.md): a reviewed migration with hash-guarded rollback.

@@ -62,6 +62,7 @@ RIGHT NOW            +-------------------------------------------+
   Firewall dashboard | Recorded consumers and segments           |
 RECORDED USAGE       | Collection and installation evidence      |
   Devices            +-------------------------------------------+
+  People
   Segments
   Applications
   Websites

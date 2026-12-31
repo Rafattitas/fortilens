@@ -32,6 +32,7 @@ release archives. The captures here use `management/static/` and the actual
 | [Websites](18-websites.png) | Opt-in: recorded usage by website and the devices that used a selected site (synthetic data). |
 | [Alerts](19-alerts.png) | One alert open now and the messages sent before it, with each channel's delivery. |
 | [Alerts & Reports settings](20-alert-settings.png) | Telegram and email channels, alert rules, working hours and reports; stored secrets are never shown. |
+| [People](21-people.png) | Usage by the person signed in on each device, and the devices of a selected person (invented names). |
 
 ## Regenerate
 
@@ -55,13 +56,13 @@ The script binds only an ephemeral loopback port, blocks requests outside that
 origin, accepts only read-only synthetic API requests and uses temporary isolated
 browser contexts. It freezes fixture time, waits for local fonts and rejects
 JavaScript errors, unhandled routes and outer-page horizontal overflow. It
-replaces the nineteen named PNGs and writes [manifest.json](manifest.json), plus
+replaces the twenty named PNGs and writes [manifest.json](manifest.json), plus
 a contact sheet and capture results under ignored `qa-private/presentation/`.
 Review every image before committing; automation does not replace visual review.
 
 The manifest records fixture time, browser version, viewport/state and SHA256
 hashes of source files and captures. The checked-in set was captured twice with
-the recorded browser and all nineteen PNG hashes matched. Identical bytes across
+the recorded browser and all twenty PNG hashes matched. Identical bytes across
 browser, platform or font-rendering changes are not promised. Regenerate the set
 and manifest together after frontend changes; do not reuse stale provenance.
 

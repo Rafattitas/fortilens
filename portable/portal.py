@@ -220,6 +220,23 @@ class Portal:
             self.attempts[address] = (start, count + 1)
             return count < 10
 
+    def refund_attempt(self, address):
+        """Give back the attempt a successful sign-in used.
+
+        The attempt still counts before the password check, so parallel guesses
+        cannot overrun the limit; only rejected attempts use up the budget, as
+        in the management console.
+        """
+        with self.lock:
+            entry = self.attempts.get(address)
+            if entry is None:
+                return
+            start, count = entry
+            if count <= 1:
+                del self.attempts[address]
+            else:
+                self.attempts[address] = (start, count - 1)
+
     def cookie(self, token="", *, clear=False):
         return (
             f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; "
@@ -483,6 +500,7 @@ def handler(portal):
                     or not hmac.compare_digest(password.encode(), portal.password.encode())
                 ):
                     return self.send(401, {"error": "authentication_required"})
+                portal.refund_attempt(self.client_address[0])
                 # No upstream or Grafana credential is returned to the browser.
                 return self.send(200, {"authenticated": True}, cookie=portal.cookie(portal.issue()))
             api_credential = (

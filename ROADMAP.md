@@ -18,7 +18,13 @@ Linux/amd64 installation.
 - Current-source Web Setup & Settings, independent management/helper services,
   reviewed configuration apply/rollback and protected native monitoring/reports.
 - Read-only diagnostics and optional paused alert candidates.
-- Application usage from FortiGate Application Control labels.
+- Alerts to Telegram and email, and scheduled daily, weekly and monthly reports,
+  including a per-line report for the provider.
+- What each Internet line carried, from its own counters, and the devices whose
+  recorded traffic left through it.
+- Application usage from FortiGate Application Control labels, and opt-in website
+  usage.
+- Usage by the person signed in on each device, from names the FortiGate knows.
 - Live usage from FortiGate realtime sessions and WAN interface counters.
 - Compact accounting storage with a three-day raw ledger by default, and pruning
   of the oldest raw days instead of stopping at the storage limit.
@@ -48,8 +54,9 @@ Status: planned validation and extensions beyond the existing accounting engine.
 - Reconcile controlled real-device windows against independent byte references.
 - Validate late delivery, clock changes, long-lived sessions and historical
   VLAN/source evidence across documented FortiOS versions.
-- Design per-WAN consumption attribution with explicit handling of SD-WAN,
-  policy-dependent routes and unknown egress evidence.
+- Shipped: consumption per line from the egress interface each record names. Still
+  planned: explicit handling of policy-dependent routes and records without an
+  egress interface.
 - Review long-term aggregation and source-completeness evidence without
   converting missing records into zero usage or claiming certified billing.
 
@@ -61,13 +68,14 @@ design before any incompatible change.
 Status: planned extensions; day/week/month/custom reports already exist.
 
 - Review export formats, access controls and protection of endpoint identity data.
-- Design scheduled weekly/monthly delivery as an explicit opt-in capability.
+- Shipped (opt-in): scheduled daily, weekly and monthly reports by Telegram and
+  email. See [alerts and reports](docs/operations/ALERTS.md).
 - Evaluate comparative reports (period against period) against retained summary coverage.
 - Add reproducible report-generation and export compatibility tests.
 
 ## Milestone 4 — Website and application analytics
 
-Status: application usage and opt-in website usage on `main`; DNS-based domains planned.
+Status: application usage and opt-in website usage shipped; DNS-based domains planned.
 
 - Shipped: usage by FortiGate Application Control label and category, the devices
   that used each application, GenAI and risk filters, daily history, and

@@ -17,7 +17,9 @@ lets people click through every page without a FortiGate or a server.
   refuses every write with a "read-only demo" message. A report Preview sends
   nothing, so the demo answers it with a synthetic report; Send test message
   and Send a sample now are refused like any other write. It also sets the first
-  embedded view, which the management service normally writes into its HTML.
+  embedded view, which the management service normally writes into its HTML, and
+  shows the label that says what the open page answers, with a link to its
+  section in the console guide.
 
 Nothing in `demo/` is installed, packaged into a container or loaded by a real
 installation.

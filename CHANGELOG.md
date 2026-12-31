@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Accounting no longer skips a batch now and then with
+  `accounting_storage_unavailable`. The accounting worker made two small reads
+  without the engine lock while the alert check, once a minute, used the same
+  database connection. The two could fail with SQLITE_MISUSE, which delayed
+  that batch by one poll interval, or silently get each other's value. Every use
+  of that connection now takes the lock.
+- The log says which part of a failed poll, prune or late sweep failed and
+  names the SQLite result, for example
+  `phase=poll detail=SQLITE_BUSY/OperationalError`. The error message itself is
+  still never logged.
+- The report gateway's own sign-in, the one `--enable-portal` offers, counts
+  only rejected attempts toward its limit of 10 a minute per address, as the
+  management console's does.
+
+### Documentation and online demo
+
+- The README lists People and each line's usage among the questions FortiLens
+  answers. The roadmap marks alerts, scheduled reports, usage per line, website
+  usage and usage by person as shipped.
+- Every screenshot is taken again from the current interface, with a new one of
+  People.
+- The online demo says what the open page answers, with a link to its section in
+  the console guide.
+- Each period on the demo's usage pages has its own dates and totals. People and
+  Websites showed a week under "Today", and the totals never changed.
+
 ## v0.7.4 — 2026-12-07 — Usage by person, and accounting that keeps up on a busy site
 
 ### Upgrade
